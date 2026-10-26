@@ -21,6 +21,8 @@ namespace EasyBlockSupport.Services
 
         Task<JournalActionResultDTO> DeleteJournalAsync(
             string voucherNo, string companyCode, string deletedBy, string reason);
+        Task<MemberDeletionInfoDTO?> GetMemberForDeletionAsync(string searchTerm, string companyCode);
+        Task<MemberDeleteResultDTO> DeleteMemberAsync(int memberId, string companyCode, string deletedBy, string reason);
     }
 
     public class FunctionService : IFunctionService
@@ -1869,6 +1871,327 @@ namespace EasyBlockSupport.Services
         {
             try { return System.Net.Dns.GetHostName(); }
             catch { return Environment.MachineName; }
+        }
+
+        #endregion
+
+        #region Member Deletion (Wallet first, then Member)
+
+        public async Task<MemberDeletionInfoDTO?> GetMemberForDeletionAsync(string searchTerm, string companyCode)
+        {
+            if (string.IsNullOrWhiteSpace(searchTerm))
+                return null;
+
+            var term = searchTerm.Trim().ToLowerInvariant();
+
+            // Strict lookup — exact member number, case-insensitive.
+            // No company filter: this is a support tool.
+            var member = await _context.Members
+                .Where(m => m.MemberNo != null && m.MemberNo.ToLower() == term)
+                .OrderByDescending(m => m.Id)
+                .FirstOrDefaultAsync();
+
+            if (member == null)
+                return null;
+
+            var targetCompanyCode = member.CompanyCode ?? string.Empty;
+
+            // Enrich with wallet + dependency counts
+            var wallet = await _context.Wallets
+                .FirstOrDefaultAsync(w => w.MemberId == member.Id
+                                       && w.CompanyCode == targetCompanyCode);
+
+            var contributionCount = await _context.Contribs
+                .CountAsync(c => c.MemberNo == member.MemberNo
+                              && c.CompanyCode == targetCompanyCode);
+
+            var shareRowCount = await _context.Shares
+                .CountAsync(s => s.MemberNo == member.MemberNo
+                              && s.CompanyCode == targetCompanyCode);
+
+            var loanCount = await _context.Loans
+                .CountAsync(l => l.MemberNo == member.MemberNo
+                              && l.CompanyCode == targetCompanyCode);
+
+            var nextOfKeenCount = await _context.NextOfKeens
+                .CountAsync(n => n.MemberNo == member.MemberNo);
+
+            return new MemberDeletionInfoDTO
+            {
+                Id = member.Id,
+                MemberNo = member.MemberNo ?? string.Empty,
+                FullName = $"{member.Surname} {member.OtherNames}".Trim(),
+                Idno = member.Idno,
+                Email = member.Email ?? member.EmailAddress,
+                MobileNo = member.MobileNo ?? member.PhoneNo,
+                Employer = member.Employer,
+                Station = member.Station,
+                CompanyCode = targetCompanyCode,
+                RegFee = member.RegFee,
+                InitShares = member.InitShares,
+                ShareCap = member.ShareCap,
+                MonthlyContr = member.MonthlyContr,
+                MembershipType = member.MembershipType,
+                Status = member.Status,
+                Withdrawn = member.Withdrawn,
+                Archived = member.Archived,
+                ApplicDate = member.ApplicDate,
+                EffectDate = member.EffectDate,
+
+                HasWallet = wallet != null,
+                WalletAddress = wallet?.Address,
+                WalletBalance = wallet?.Balance ?? 0,
+                WalletCapitalBalance = wallet?.CapitalBalance ?? 0,
+                WalletDepositBalance = wallet?.DepositBalance ?? 0,
+
+                ContributionCount = contributionCount,
+                ShareRowCount = shareRowCount,
+                LoanCount = loanCount,
+                NextOfKeenCount = nextOfKeenCount
+            };
+        }
+
+        public async Task<MemberDeleteResultDTO> DeleteMemberAsync(
+            int memberId, string companyCode, string deletedBy, string reason)
+        {
+            // -------- 0. Validation --------
+            if (memberId <= 0)
+                throw new ArgumentException("Member id is required.", nameof(memberId));
+            if (string.IsNullOrWhiteSpace(deletedBy))
+                throw new ArgumentException("DeletedBy (user) is required.", nameof(deletedBy));
+            if (string.IsNullOrWhiteSpace(reason))
+                throw new ArgumentException("A reason is required to delete a member.", nameof(reason));
+
+            using var transaction = await _context.Database.BeginTransactionAsync();
+
+            try
+            {
+                _logger.LogInformation(
+                    "DeleteMember requested. Id={Id}, CallerCompany={Company}, By={User}, Reason={Reason}",
+                    memberId, companyCode, deletedBy, reason);
+
+                // ============================================================
+                // 1. LOAD MEMBER — NO COMPANY FILTER (support tool)
+                // ============================================================
+                var member = await _context.Members
+                    .FirstOrDefaultAsync(m => m.Id == memberId);
+
+                if (member == null)
+                    throw new InvalidOperationException($"Member {memberId} was not found.");
+
+                var targetCompanyCode = member.CompanyCode
+                    ?? throw new InvalidOperationException(
+                        $"Member {memberId} has no company code.");
+
+                var memberNo = member.MemberNo ?? string.Empty;
+
+                _logger.LogInformation(
+                    "Member found. MemberNo={MemberNo}, Company={Company}, Name={Name}",
+                    memberNo, targetCompanyCode,
+                    $"{member.Surname} {member.OtherNames}".Trim());
+
+                // ============================================================
+                // 2. LOAD WALLET (may not exist) — delete wallet FIRST
+                // ============================================================
+                var wallet = await _context.Wallets
+                    .FirstOrDefaultAsync(w => w.MemberId == member.Id
+                                           && w.CompanyCode == targetCompanyCode);
+
+                if (wallet != null)
+                {
+                    _logger.LogInformation(
+                        "Wallet found for member {MemberNo}: Address={Addr}, Balance={Bal}",
+                        memberNo, wallet.Address, wallet.Balance);
+                }
+
+                // ============================================================
+                // 3. LOAD NEXT OF KIN ROWS (FK to Member)
+                // ============================================================
+                var nextOfKeens = await _context.NextOfKeens
+                    .Where(n => n.MemberNo == memberNo)
+                    .ToListAsync();
+
+                // ============================================================
+                // 4. SNAPSHOT FOR AUDIT + BLOCKCHAIN
+                // ============================================================
+                var snapshot = new
+                {
+                    member.Id,
+                    member.MemberNo,
+                    FullName = $"{member.Surname} {member.OtherNames}".Trim(),
+                    member.Idno,
+                    member.Email,
+                    member.MobileNo,
+                    member.Employer,
+                    member.CompanyCode,
+                    WalletAddress = wallet?.Address,
+                    WalletBalance = wallet?.Balance,
+                    WalletCapitalBalance = wallet?.CapitalBalance,
+                    WalletDepositBalance = wallet?.DepositBalance,
+                    NextOfKeenCount = nextOfKeens.Count,
+                    DeletedBy = deletedBy,
+                    Reason = reason,
+                    DeletedAt = DateTime.Now
+                };
+
+                // ============================================================
+                // 5. BLOCKCHAIN RECORD (before any deletes)
+                // ============================================================
+                var blockchainTx = new BlockchainTransaction
+                {
+                    TransactionId = Guid.NewGuid().ToString(),
+                    TransactionType = "MEMBER_PERMANENTLY_DELETED",
+                    MemberNo = memberNo,
+                    CompanyCode = targetCompanyCode,
+                    Amount = wallet?.Balance ?? 0,
+                    Timestamp = DateTime.Now,
+                    DataHash = await _blockchainService.GenerateTransactionHash(snapshot),
+                    PayloadJson = System.Text.Json.JsonSerializer.Serialize(snapshot),
+                    OffChainReferenceId = memberNo,
+                    Status = "CONFIRMED",
+                    CreatedAt = DateTime.Now
+                };
+
+                _context.BlockchainTransactions.Add(blockchainTx);
+                await _context.SaveChangesAsync();
+
+                // ============================================================
+                // 6. DELETE WALLET FIRST  ← ORDER MATTERS
+                // ============================================================
+                if (wallet != null)
+                {
+                    _logger.LogInformation(
+                        "Deleting wallet {Address} for member {MemberNo}",
+                        wallet.Address, memberNo);
+
+                    _context.Wallets.Remove(wallet);
+                    await _context.SaveChangesAsync();
+                }
+
+                // ============================================================
+                // 7. DELETE NEXT OF KIN ROWS
+                // ============================================================
+                if (nextOfKeens.Any())
+                {
+                    _context.NextOfKeens.RemoveRange(nextOfKeens);
+                    _logger.LogInformation(
+                        "Removed {Count} NextOfKeen row(s) for member {MemberNo}",
+                        nextOfKeens.Count, memberNo);
+                    await _context.SaveChangesAsync();
+                }
+
+                // ============================================================
+                // 8. DELETE THE MEMBER
+                // ============================================================
+                _logger.LogInformation("Deleting member {MemberNo} from Members table", memberNo);
+                _context.Members.Remove(member);
+                await _context.SaveChangesAsync();
+
+                // ============================================================
+                // 9. AUDIT TRAIL
+                // ============================================================
+                var (ip, browser, host) = GetClientInfo();
+                var correlationId = GetCorrelationId();
+                var now = DateTime.Now;
+
+                var auditOldValue = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    member = new
+                    {
+                        member.Id,
+                        member.MemberNo,
+                        member.Surname,
+                        member.OtherNames,
+                        member.Idno,
+                        member.Email,
+                        member.MobileNo,
+                        member.Employer,
+                        member.CompanyCode
+                    },
+                    wallet = wallet == null ? null : new
+                    {
+                        wallet.Address,
+                        wallet.Balance,
+                        wallet.CapitalBalance,
+                        wallet.DepositBalance
+                    },
+                    nextOfKeenCount = nextOfKeens.Count
+                });
+
+                var auditNewValue = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    memberId,
+                    memberNo,
+                    deleted = true,
+                    deletedAt = now,
+                    deletedBy
+                });
+
+                var auditExtraData = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    memberId,
+                    memberNo,
+                    fullName = $"{member.Surname} {member.OtherNames}".Trim(),
+                    companyCode = targetCompanyCode,
+                    reason,
+                    deletedBy,
+                    deletedAt = now,
+                    walletDeleted = wallet != null,
+                    walletAddress = wallet?.Address,
+                    walletBalanceAtDeletion = wallet?.Balance,
+                    nextOfKeenDeleted = nextOfKeens.Count,
+                    blockchainTxId = blockchainTx.TransactionId,
+                    correlationId
+                });
+
+                _context.AuditTrails.Add(new AuditTrail
+                {
+                    CompanyCode = targetCompanyCode,
+                    UserId = deletedBy,
+                    UserName = deletedBy,
+                    ActionType = "MEMBER_DELETE",
+                    ActionDescription = $"Permanently deleted member {memberNo} and wallet",
+                    TableName = "Members, Wallets, NextOfKeens, BlockchainTransactions",
+                    RecordId = memberNo,
+                    OldValue = auditOldValue,
+                    NewValue = auditNewValue,
+                    IpAddress = ip,
+                    BrowserAgent = browser,
+                    HostName = host ?? GetHostNameFallback(),
+                    CorrelationId = correlationId,
+                    AuditTime = now,
+                    Module = "MEMBER",
+                    BlockchainTxId = blockchainTx.TransactionId,
+                    ExtraData = auditExtraData
+                });
+
+                await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
+
+                _logger.LogInformation(
+                    "Member {MemberNo} PERMANENTLY DELETED. Wallet={WalletAddr}, " +
+                    "NextOfKeen={Nok}, BlockchainTxId={Tx}",
+                    memberNo, wallet?.Address ?? "N/A", nextOfKeens.Count,
+                    blockchainTx.TransactionId);
+
+                return new MemberDeleteResultDTO
+                {
+                    Success = true,
+                    Message = $"Member {memberNo} and wallet have been permanently deleted.",
+                    MemberId = memberId,
+                    MemberNo = memberNo,
+                    WalletAddressDeleted = wallet?.Address,
+                    BlockchainTxId = blockchainTx.TransactionId,
+                    DeletedAt = DateTime.Now,
+                    DeletedBy = deletedBy
+                };
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                _logger.LogError(ex, "Error permanently deleting member {Id}", memberId);
+                throw;
+            }
         }
 
         #endregion

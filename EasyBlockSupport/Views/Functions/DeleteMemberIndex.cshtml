@@ -1,0 +1,364 @@
+﻿@{
+    ViewData["Title"] = "Delete Member";
+    Layout = "~/Views/Shared/_Layout.cshtml";
+}
+
+<div class="container-fluid">
+    <div class="row">
+        <div class="col-md-10 mx-auto">
+            <div class="card">
+                <div class="col-12">
+                    <div class="d-flex align-items-center">
+                        <a asp-action="Index" class="btn btn-outline-secondary me-3">
+                            <i class="bi bi-arrow-left"></i> Back
+                        </a>
+                        <h2 class="page-title mb-0">
+                            <i class="bi bi-person-x text-danger me-2"></i> Delete Member
+                        </h2>
+                    </div>
+                </div>
+
+                @if (TempData["ErrorMessage"] != null)
+                {
+                    <div class="alert alert-danger alert-dismissible fade show">
+                        <i class="bi bi-exclamation-triangle-fill me-2"></i>
+                        @TempData["ErrorMessage"]
+                        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+                    </div>
+                }
+                @if (TempData["SuccessMessage"] != null)
+                {
+                    <div class="alert alert-success alert-dismissible fade show">
+                        <i class="bi bi-check-circle-fill me-2"></i>
+                        @TempData["SuccessMessage"]
+                        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+                    </div>
+                }
+
+                <div class="card-header bg-danger text-white">
+                    <h5 class="card-title mb-0">
+                        <i class="bi bi-search me-2"></i> Search Member to Delete
+                    </h5>
+                </div>
+                <div class="card-body">
+                    <div class="alert alert-warning">
+                        <i class="bi bi-exclamation-triangle-fill me-2"></i>
+                        <strong>Warning:</strong> This action will permanently delete the member,
+                        their wallet, and their next-of-kin records. This cannot be undone.
+                    </div>
+
+                    <div class="mb-4">
+                        <label for="searchTerm" class="form-label fw-bold">Member Number</label>
+                        <div class="input-group">
+                            <input type="text" class="form-control form-control-lg" id="searchTerm"
+                                   placeholder="Enter Member No..." autocomplete="off" />
+                            <button type="button" class="btn btn-primary" id="searchBtn">
+                                <i class="bi bi-search"></i> Search
+                            </button>
+                        </div>
+                        <small class="text-muted">Press Enter or click Search</small>
+                    </div>
+
+                    <div id="memberDetails" style="display:none;"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div id="loadingOverlay"
+     style="display:none; position:fixed; top:0; left:0; width:100%; height:100%;
+            background:rgba(0,0,0,0.5); z-index:9999; text-align:center; padding-top:20%;">
+    <div class="spinner-border text-light" style="width:3rem; height:3rem;" role="status">
+        <span class="visually-hidden">Loading...</span>
+    </div>
+    <div class="text-light mt-2" id="loadingMessage">Processing...</div>
+</div>
+
+@section Scripts {
+    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+    <script>
+        function showLoading(show, message) {
+            if (show) {
+                $('#loadingMessage').text(message || 'Processing...');
+                $('#loadingOverlay').fadeIn(150);
+            } else {
+                $('#loadingOverlay').fadeOut(150);
+            }
+        }
+
+        function escapeHtml(text) {
+            if (!text) return '';
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        function formatCurrency(amount) {
+            return new Intl.NumberFormat('en-KE',
+                { style: 'currency', currency: 'KES' }).format(amount || 0);
+        }
+
+        async function searchMember() {
+            const term = document.getElementById('searchTerm').value.trim();
+            const box = document.getElementById('memberDetails');
+
+            if (!term) {
+                Swal.fire('Input required', 'Please enter a member number.', 'warning');
+                return;
+            }
+
+            box.style.display = 'block';
+            box.innerHTML = '';
+            showLoading(true, 'Searching for member...');
+
+            try {
+                const resp = await fetch(
+                    `/Functions/GetMemberDetailsForDeletion?searchTerm=${encodeURIComponent(term)}`);
+                const data = await resp.json();
+                showLoading(false);
+
+                if (!data.success) {
+                    box.innerHTML = `
+                        <div class="alert alert-danger">
+                            <i class="bi bi-exclamation-triangle-fill me-2"></i>
+                            ${escapeHtml(data.message)}
+                        </div>`;
+                    return;
+                }
+
+                renderMember(data.member);
+            } catch (err) {
+                showLoading(false);
+                console.error(err);
+                box.innerHTML = `
+                    <div class="alert alert-danger">
+                        <i class="bi bi-exclamation-triangle-fill me-2"></i>
+                        Unexpected error: ${escapeHtml(err.message)}
+                    </div>`;
+            }
+        }
+
+        function renderMember(m) {
+            const box = document.getElementById('memberDetails');
+
+            const walletBlock = m.hasWallet
+                ? `<div class="alert alert-info mb-3">
+                       <i class="bi bi-wallet2 me-2"></i>
+                       <strong>Wallet will also be deleted</strong><br/>
+                       <small>Address: <code>${escapeHtml(m.walletAddress)}</code></small><br/>
+                       <small>Balance: <strong>${formatCurrency(m.walletBalance)}</strong>
+                       &nbsp;|&nbsp; Capital: ${formatCurrency(m.walletCapitalBalance)}
+                       &nbsp;|&nbsp; Deposits: ${formatCurrency(m.walletDepositBalance)}</small>
+                   </div>`
+                : `<div class="alert alert-secondary mb-3">
+                       <i class="bi bi-wallet2 me-2"></i>
+                       This member has no wallet on record.
+                   </div>`;
+
+            const deps = [];
+            if (m.contributionCount > 0)
+                deps.push(`${m.contributionCount} contribution(s)`);
+            if (m.shareRowCount > 0)
+                deps.push(`${m.shareRowCount} share row(s)`);
+            if (m.loanCount > 0)
+                deps.push(`${m.loanCount} loan(s)`);
+            if (m.nextOfKeenCount > 0)
+                deps.push(`${m.nextOfKeenCount} next-of-kin record(s)`);
+
+            const depsBlock = deps.length > 0
+                ? `<div class="alert alert-warning mb-3">
+                       <i class="bi bi-exclamation-triangle-fill me-2"></i>
+                       <strong>Dependencies:</strong> ${deps.join(', ')}<br/>
+                       <small>These are NOT deleted by this action. Only the member,
+                       wallet, and next-of-kin rows are removed.</small>
+                   </div>`
+                : '';
+
+            box.innerHTML = `
+                <div class="card mt-3">
+                    <div class="card-header bg-light"><h6 class="mb-0">Member Details</h6></div>
+                    <div class="card-body">
+                        <div class="row mb-3">
+                            <div class="col-md-6">
+                                <small class="text-muted">Member No</small>
+                                <p class="fw-bold mb-0">${escapeHtml(m.memberNo)}</p>
+                            </div>
+                            <div class="col-md-6">
+                                <small class="text-muted">Full Name</small>
+                                <p class="fw-bold mb-0">${escapeHtml(m.fullName)}</p>
+                            </div>
+                        </div>
+                        <div class="row mb-3">
+                            <div class="col-md-6">
+                                <small class="text-muted">ID Number</small>
+                                <p>${escapeHtml(m.idno || 'N/A')}</p>
+                            </div>
+                            <div class="col-md-6">
+                                <small class="text-muted">Email</small>
+                                <p>${escapeHtml(m.email || 'N/A')}</p>
+                            </div>
+                        </div>
+                        <div class="row mb-3">
+                            <div class="col-md-6">
+                                <small class="text-muted">Mobile</small>
+                                <p>${escapeHtml(m.mobileNo || 'N/A')}</p>
+                            </div>
+                            <div class="col-md-6">
+                                <small class="text-muted">Employer</small>
+                                <p>${escapeHtml(m.employer || 'N/A')}</p>
+                            </div>
+                        </div>
+                        <div class="row mb-3">
+                            <div class="col-md-6">
+                                <small class="text-muted">Membership Type</small>
+                                <p>${escapeHtml(m.membershipType || 'N/A')}</p>
+                            </div>
+                            <div class="col-md-6">
+                                <small class="text-muted">Status</small>
+                                <p>${escapeHtml(String(m.status ?? ''))}</p>
+                            </div>
+                        </div>
+
+                        <hr />
+
+                        ${walletBlock}
+                        ${depsBlock}
+
+                        <hr />
+
+                        <div class="mb-3">
+                            <label for="reason" class="form-label fw-bold text-danger">
+                                Reason for Deletion *
+                            </label>
+                            <textarea id="reason" class="form-control" rows="3"
+                                      placeholder="Provide a detailed reason..."></textarea>
+                        </div>
+
+                        <div class="mb-3 form-check">
+                            <input class="form-check-input" type="checkbox" id="confirmCheck">
+                            <label class="form-check-label text-danger" for="confirmCheck">
+                                I understand this will permanently delete the member and their wallet.
+                                This cannot be undone.
+                            </label>
+                        </div>
+
+                        <div class="d-flex justify-content-end gap-2">
+                            <button type="button" class="btn btn-secondary" onclick="clearSearch()">
+                                <i class="bi bi-x-circle"></i> Clear
+                            </button>
+                            <button type="button" class="btn btn-danger" id="deleteBtn" disabled>
+                                <i class="bi bi-trash"></i> Permanently Delete
+                            </button>
+                        </div>
+                    </div>
+                </div>`;
+
+            document.getElementById('confirmCheck').addEventListener('change', function () {
+                document.getElementById('deleteBtn').disabled = !this.checked;
+            });
+
+            document.getElementById('deleteBtn').addEventListener('click', function () {
+                confirmDelete(m);
+            });
+        }
+
+        async function confirmDelete(m) {
+            const reason = document.getElementById('reason').value.trim();
+
+            if (!reason) {
+                Swal.fire('Reason required',
+                    'Please provide a reason for deleting the member.', 'warning');
+                return;
+            }
+
+            const result = await Swal.fire({
+                title: 'Delete this member?',
+                html: `
+                    <p>You are about to <strong>permanently delete</strong>:</p>
+                    <table class="table table-sm text-start mt-2">
+                        <tr><td><strong>Member:</strong></td><td>${escapeHtml(m.fullName)} (${escapeHtml(m.memberNo)})</td></tr>
+                        <tr><td><strong>Wallet:</strong></td><td>${m.hasWallet ? escapeHtml(m.walletAddress) : 'None'}</td></tr>
+                        <tr><td><strong>Wallet Balance:</strong></td><td>${formatCurrency(m.walletBalance)}</td></tr>
+                        <tr><td><strong>Reason:</strong></td><td>${escapeHtml(reason)}</td></tr>
+                    </table>
+                    <p class="text-danger mb-0">This cannot be undone.</p>`,
+                icon: 'warning',
+                showCancelButton: true,
+                confirmButtonText: 'Yes, delete it',
+                cancelButtonText: 'Cancel',
+                confirmButtonColor: '#dc3545',
+                cancelButtonColor: '#6c757d',
+                reverseButtons: true
+            });
+
+            if (!result.isConfirmed) return;
+
+            const form = document.createElement('form');
+            form.method = 'post';
+            form.action = '/Functions/ConfirmDeleteMember';
+            form.style.display = 'none';
+
+            const token = document.createElement('input');
+            token.type = 'hidden';
+            token.name = '__RequestVerificationToken';
+            token.value = '@Html.AntiForgeryToken()'.match(/value="([^"]+)"/)?.[1] ?? '';
+            form.appendChild(token);
+
+            const idInput = document.createElement('input');
+            idInput.type = 'hidden';
+            idInput.name = 'memberId';
+            idInput.value = m.id;
+            form.appendChild(idInput);
+
+            const reasonInput = document.createElement('input');
+            reasonInput.type = 'hidden';
+            reasonInput.name = 'reason';
+            reasonInput.value = reason;
+            form.appendChild(reasonInput);
+
+            document.body.appendChild(form);
+
+            showLoading(true, 'Deleting member...');
+            form.submit();
+        }
+
+        function clearSearch() {
+            document.getElementById('searchTerm').value = '';
+            const box = document.getElementById('memberDetails');
+            box.style.display = 'none';
+            box.innerHTML = '';
+        }
+
+        $(document).ready(function () {
+            $('#searchBtn').on('click', searchMember);
+            $('#searchTerm').on('keypress', function (e) {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    searchMember();
+                }
+            });
+
+            @if (TempData["SuccessMessage"] != null)
+            {
+                    <text>
+                    Swal.fire({
+                        toast: true, position: 'top-end', icon: 'success',
+                        title: @Html.Raw(System.Text.Json.JsonSerializer.Serialize(TempData["SuccessMessage"])),
+                        showConfirmButton: false, timer: 4000, timerProgressBar: true
+                    });
+                    </text>
+            }
+            @if (TempData["ErrorMessage"] != null)
+            {
+                    <text>
+                    Swal.fire({
+                        toast: true, position: 'top-end', icon: 'error',
+                        title: @Html.Raw(System.Text.Json.JsonSerializer.Serialize(TempData["ErrorMessage"])),
+                        showConfirmButton: false, timer: 5000, timerProgressBar: true
+                    });
+                    </text>
+            }
+        });
+    </script>
+}

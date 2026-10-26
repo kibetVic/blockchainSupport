@@ -90,15 +90,15 @@ namespace EasyBlockSupport.Controllers
                         return View(model);
                     }
 
-                    //// ============================================================
-                    //// ✅ SUPERUSER GATE — only Superuser == 1 can log in
-                    //// ============================================================
-                    //if (user.Superuser != 1)
-                    //{
-                    //    _logger.LogWarning($"Non-superuser '{user.UserName}' attempted to log in.");
-                    //    ModelState.AddModelError(string.Empty, "Access denied. Only Super Users can log in.");
-                    //    return View(model);
-                    //}
+                    // ============================================================
+                    // ✅ SUPERUSER GATE — only Superuser == 1 can log in
+                    // ============================================================
+                    if (user.Superuser != 1)
+                    {
+                        _logger.LogWarning($"Non-superuser '{user.UserName}' attempted to log in.");
+                        ModelState.AddModelError(string.Empty, "Access denied. Only Super Users can log in.");
+                        return View(model);
+                    }
 
                     // Check if account is locked
                     if (user.IsLocked == true)

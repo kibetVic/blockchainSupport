@@ -629,5 +629,120 @@ namespace EasyBlockSupport.Controllers
                 return RedirectToAction("JournalActions");
             }
         }
+
+        // ============================================================
+        // MEMBER DELETION
+        // ============================================================
+
+        [HttpGet]
+        public IActionResult DeleteMemberIndex()
+        {
+            return View();
+        }
+
+        [HttpGet]
+        public async Task<IActionResult> GetMemberDetailsForDeletion(string searchTerm)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(searchTerm))
+                    return Json(new { success = false, message = "Please enter a member number." });
+
+                var companyCode = GetUserCompanyCode();
+                var member = await _functionService.GetMemberForDeletionAsync(searchTerm, companyCode);
+
+                if (member == null)
+                {
+                    return Json(new
+                    {
+                        success = false,
+                        message = $"No member found with member number '{searchTerm}'."
+                    });
+                }
+
+                return Json(new
+                {
+                    success = true,
+                    member = new
+                    {
+                        id = member.Id,
+                        memberNo = member.MemberNo,
+                        fullName = member.FullName,
+                        idno = member.Idno,
+                        email = member.Email,
+                        mobileNo = member.MobileNo,
+                        employer = member.Employer,
+                        station = member.Station,
+                        membershipType = member.MembershipType,
+                        status = member.Status,
+                        withdrawn = member.Withdrawn,
+                        archived = member.Archived,
+                        applicDate = member.ApplicDate?.ToString("yyyy-MM-dd"),
+                        effectDate = member.EffectDate?.ToString("yyyy-MM-dd"),
+                        hasWallet = member.HasWallet,
+                        walletAddress = member.WalletAddress,
+                        walletBalance = member.WalletBalance,
+                        walletCapitalBalance = member.WalletCapitalBalance,
+                        walletDepositBalance = member.WalletDepositBalance,
+                        contributionCount = member.ContributionCount,
+                        shareRowCount = member.ShareRowCount,
+                        loanCount = member.LoanCount,
+                        nextOfKeenCount = member.NextOfKeenCount
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error looking up member for deletion {SearchTerm}", searchTerm);
+                return Json(new { success = false, message = "Error: " + ex.Message });
+            }
+        }
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> ConfirmDeleteMember(int memberId, string reason)
+        {
+            try
+            {
+                if (memberId <= 0)
+                {
+                    TempData["ErrorMessage"] = "A valid member must be selected.";
+                    return RedirectToAction("DeleteMemberIndex");
+                }
+
+                if (string.IsNullOrWhiteSpace(reason))
+                {
+                    TempData["ErrorMessage"] = "Please provide a reason for deleting the member.";
+                    return RedirectToAction("DeleteMemberIndex");
+                }
+
+                var companyCode = GetUserCompanyCode();
+                var userId = User.Identity?.Name ?? "SYSTEM";
+
+                var result = await _functionService.DeleteMemberAsync(
+                    memberId, companyCode, userId, reason);
+
+                TempData["SuccessMessage"] = result.Message;
+                return RedirectToAction("DeleteMemberIndex");
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                _logger.LogWarning(ex, "Unauthorized delete attempt for member {Id}", memberId);
+                TempData["ErrorMessage"] = "You are not authorized to delete that member.";
+                return RedirectToAction("DeleteMemberIndex");
+            }
+            catch (InvalidOperationException ex)
+            {
+                _logger.LogWarning(ex, "Delete refused for member {Id}: {Message}", memberId, ex.Message);
+                TempData["ErrorMessage"] = ex.Message;
+                return RedirectToAction("DeleteMemberIndex");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Unexpected error deleting member {Id}", memberId);
+                TempData["ErrorMessage"] = "An unexpected error occurred while deleting the member.";
+                return RedirectToAction("DeleteMemberIndex");
+            }
+        }
     }
 }
