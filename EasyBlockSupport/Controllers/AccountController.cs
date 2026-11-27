@@ -498,6 +498,37 @@ namespace EasyBlockSupport.Controllers
         #region Audit Helper
 
         /// <summary>
+        /// Returns the roles visible to the current user.
+        /// Non-Super Admins cannot see or assign Super Admin / System Admin roles.
+        /// </summary>
+        private List<string> GetVisibleUserGroupsForCurrentUser(List<string> allGroups)
+        {
+            var currentUserRole = User.FindFirstValue(ClaimTypes.Role);
+            var currentUserGroup = User.FindFirstValue("UserGroup");
+
+            bool isSuperAdmin = currentUserRole == "Super Admin"
+                             || currentUserGroup == "Super Admin"
+                             || currentUserRole == "SuperAdmin";
+
+            if (isSuperAdmin)
+                return allGroups;
+
+            // Roles hidden from non-Super Admins
+            var restrictedRoles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "Super Admin",
+                "SuperAdmin",
+                "System Admin",
+                "System Administrator",
+                "Administrator"
+            };
+
+            return allGroups
+                .Where(g => !restrictedRoles.Contains(g))
+                .ToList();
+        }
+
+        /// <summary>
         /// Writes one row to RuntimeData / AuditTrails capturing who did what,
         /// from where, and why. Safe to call from any controller action.
         /// </summary>
@@ -987,7 +1018,8 @@ namespace EasyBlockSupport.Controllers
                 }
 
                 // Load dropdown data for the form (filtered by company for non-super admins)
-                ViewBag.UserGroups = await _userService.GetUserGroupsAsync();
+                var allGroups = await _userService.GetUserGroupsAsync();
+                ViewBag.UserGroups = GetVisibleUserGroupsForCurrentUser(allGroups);
 
                 if (currentUserRole == "Super Admin")
                 {
@@ -1117,7 +1149,8 @@ namespace EasyBlockSupport.Controllers
 
                 // Reload dropdown data
                 await LoadCompanies();
-                ViewBag.UserGroups = await _userService.GetUserGroupsAsync();
+                var allGroups = await _userService.GetUserGroupsAsync();
+                ViewBag.UserGroups = GetVisibleUserGroupsForCurrentUser(allGroups);
 
                 TempData["ErrorMessage"] = "Please fix the validation errors.";
                 return RedirectToAction("Index");
@@ -1279,7 +1312,8 @@ namespace EasyBlockSupport.Controllers
 
                 // Load dropdown data
                 await LoadCompanies();
-                ViewBag.UserGroups = await _userService.GetUserGroupsAsync();
+                var allGroups = await _userService.GetUserGroupsAsync();
+                ViewBag.UserGroups = GetVisibleUserGroupsForCurrentUser(allGroups);
 
                 // ===== FIX: Load SubCounties for dropdown =====
                 ViewBag.SubCounties = await _context.SubCounties
@@ -1357,11 +1391,12 @@ namespace EasyBlockSupport.Controllers
 
             if (!ModelState.IsValid)
             {
-                // Reload dropdown data
+                // Reload dropdown data if there was an error
                 await LoadCompanies();
-                ViewBag.UserGroups = await _userService.GetUserGroupsAsync();
+                var reloadedGroups = await _userService.GetUserGroupsAsync();
+                ViewBag.UserGroups = GetVisibleUserGroupsForCurrentUser(reloadedGroups);
 
-                // ===== FIX: Reload SubCounties when validation fails =====
+                // ===== FIX: Reload SubCounties when there's an error =====
                 ViewBag.SubCounties = await _context.SubCounties
                     .Where(s => s.Status == "Active")
                     .OrderBy(s => s.SubCountyName)
@@ -1469,7 +1504,8 @@ namespace EasyBlockSupport.Controllers
 
             // Reload dropdown data if there was an error
             await LoadCompanies();
-            ViewBag.UserGroups = await _userService.GetUserGroupsAsync();
+            var allGroups = await _userService.GetUserGroupsAsync();
+            ViewBag.UserGroups = GetVisibleUserGroupsForCurrentUser(allGroups);
 
             // ===== FIX: Reload SubCounties when there's an error =====
             ViewBag.SubCounties = await _context.SubCounties
