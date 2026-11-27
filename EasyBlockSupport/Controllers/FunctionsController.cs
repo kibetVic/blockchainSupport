@@ -430,11 +430,30 @@ namespace EasyBlockSupport.Controllers
 
 
 
+        // ============================================================
+        // JOURNAL ACTIONS
+        // ============================================================
+
         [HttpGet]
         public IActionResult JournalActions()
         {
-            return View();   
+            return View();
         }
+
+        /// <summary>
+        /// Resolves a search term to a journal GROUP — (VNO, narration) — using this priority:
+        ///   1. Journals.VNO                     (exact, case-insensitive) → capture NARATION
+        ///   2. Gltransactions.TransactionNo     (exact) → capture DocumentNo + TransDescript
+        ///   3. Journals.Transactionno           (exact) → capture VNO + NARATION
+        ///
+        /// The unit of work is (VNO, narration). Sibling journals under the same VNO are
+        /// NEVER loaded into the working set, so a search for one journal's transaction
+        /// number can never accidentally include another journal's rows.
+        ///
+        /// Then loads all Journals + JournalsListing + Gltransactions rows for that
+        /// (VNO, narration) group and validates that all three tables agree on the
+        /// narration. Mismatches are returned as narrationIssues and block reverse/delete.
+        /// </summary>
         [HttpGet]
         public async Task<IActionResult> GetJournalDetails(string searchTerm)
         {
@@ -446,34 +465,59 @@ namespace EasyBlockSupport.Controllers
                 var term = searchTerm.Trim();
                 var termLower = term.ToLowerInvariant();
 
-                // ============================================================
-                // STEP 1 — Resolve the VOUCHER NO
-                // ============================================================
-                // The term could be either:
-                //   a) a VNO (shared by all rows of the voucher), or
-                //   b) a Transactionno (unique per row, so we must read the VNO
-                //      of the matched row and then load every sibling row).
-                //
-                // Resolve VNO in this priority order:
-                //   1. exact VNO match
-                //   2. exact Transactionno match → use its VNO
-                // ============================================================
+                // ------------------------------------------------------------
+                // STEP 1 — resolve VNO + narration (the GROUP key)
+                // ------------------------------------------------------------
                 string? resolvedVno = null;
+                string? resolvedNarration = null;
+                string matchedBy = string.Empty;
 
-                // 1a. Try exact VNO
-                resolvedVno = await _context.Journals
+                // 1a. exact VNO in Journals — capture its narration
+                var vnoHit = await _context.Journals
                     .Where(j => j.VNO != null && j.VNO.ToLower() == termLower)
-                    .Select(j => j.VNO)
+                    .OrderBy(j => j.JVID)
+                    .Select(j => new { j.VNO, j.NARATION })
                     .FirstOrDefaultAsync();
 
-                // 1b. Fall back to Transactionno → grab its VNO
+                if (vnoHit != null)
+                {
+                    resolvedVno = vnoHit.VNO;
+                    resolvedNarration = (vnoHit.NARATION ?? string.Empty).Trim();
+                    matchedBy = "VNO";
+                }
+
+                // 1b. exact TransactionNo in Gltransactions → DocumentNo + TransDescript
                 if (string.IsNullOrEmpty(resolvedVno))
                 {
-                    resolvedVno = await _context.Journals
+                    var glHit = await _context.Gltransactions
+                        .Where(g => g.TransactionNo != null && g.TransactionNo.ToLower() == termLower)
+                        .OrderByDescending(g => g.TransDate)
+                        .Select(g => new { g.DocumentNo, g.TransDescript })
+                        .FirstOrDefaultAsync();
+
+                    if (glHit != null && !string.IsNullOrEmpty(glHit.DocumentNo))
+                    {
+                        resolvedVno = glHit.DocumentNo;
+                        resolvedNarration = (glHit.TransDescript ?? string.Empty).Trim();
+                        matchedBy = "GlTransactionNo";
+                    }
+                }
+
+                // 1c. fallback: exact Transactionno in Journals → VNO + narration
+                if (string.IsNullOrEmpty(resolvedVno))
+                {
+                    var jTxHit = await _context.Journals
                         .Where(j => j.Transactionno != null && j.Transactionno.ToLower() == termLower)
                         .OrderBy(j => j.JVID)
-                        .Select(j => j.VNO)
+                        .Select(j => new { j.VNO, j.NARATION })
                         .FirstOrDefaultAsync();
+
+                    if (jTxHit != null)
+                    {
+                        resolvedVno = jTxHit.VNO;
+                        resolvedNarration = (jTxHit.NARATION ?? string.Empty).Trim();
+                        matchedBy = "JournalTransactionNo";
+                    }
                 }
 
                 if (string.IsNullOrEmpty(resolvedVno))
@@ -481,17 +525,30 @@ namespace EasyBlockSupport.Controllers
                     return Json(new
                     {
                         success = false,
-                        message = $"Journal '{searchTerm}' was not found."
+                        message = $"Journal '{searchTerm}' was not found in Journals, JournalsListing or Gltransactions."
                     });
                 }
 
-                // ============================================================
-                // STEP 2 — Load ALL rows for that VNO
-                // ============================================================
-                // This is what makes DR + CR both show even when the user
-                // searched by one row's Transactionno.
+                if (string.IsNullOrEmpty(resolvedNarration))
+                {
+                    // We found a VNO but couldn't derive a narration — treat as not found,
+                    // because the group key is incomplete.
+                    return Json(new
+                    {
+                        success = false,
+                        message = $"Voucher '{resolvedVno}' was found but its narration is empty; cannot determine which journal group to load."
+                    });
+                }
+
+                var narrationLower = resolvedNarration.ToLowerInvariant();
+
+                // ------------------------------------------------------------
+                // STEP 2 — load ALL rows for (VNO, narration) only
+                // ------------------------------------------------------------
                 var journals = await _context.Journals
-                    .Where(j => j.VNO == resolvedVno)
+                    .Where(j => j.VNO == resolvedVno
+                             && j.NARATION != null
+                             && j.NARATION.Trim().ToLower() == narrationLower)
                     .OrderBy(j => j.JVID)
                     .ToListAsync();
 
@@ -500,29 +557,143 @@ namespace EasyBlockSupport.Controllers
                     return Json(new
                     {
                         success = false,
-                        message = $"Journal '{searchTerm}' was not found."
+                        message = $"Voucher '{resolvedVno}' has no Journals rows with narration '{resolvedNarration}'."
                     });
                 }
 
-                var first = journals.First();
+                var listings = await _context.JournalsListings
+                    .Where(l => l.VoucherNo == resolvedVno
+                             && l.Narration != null
+                             && l.Narration.Trim().ToLower() == narrationLower)
+                    .ToListAsync();
 
+                var glRows = await _context.Gltransactions
+                    .Where(g => g.DocumentNo == resolvedVno
+                             && g.TransDescript != null
+                             && g.TransDescript.Trim().ToLower() == narrationLower)
+                    .OrderBy(g => g.TransDate)
+                    .ToListAsync();
+
+                // ------------------------------------------------------------
+                // STEP 3 — narration consistency validation
+                // ------------------------------------------------------------
+                var narrationIssues = new List<object>();
+
+                bool Matches(string? candidate) =>
+                    string.Equals(
+                        (candidate ?? string.Empty).Trim(),
+                        resolvedNarration.Trim(),
+                        StringComparison.OrdinalIgnoreCase);
+
+                foreach (var j in journals)
+                {
+                    if (!Matches(j.NARATION))
+                        narrationIssues.Add(new
+                        {
+                            source = "Journals",
+                            jvid = j.JVID,
+                            accountNo = j.ACCNO,
+                            actual = j.NARATION,
+                            expected = resolvedNarration
+                        });
+                }
+
+                foreach (var l in listings)
+                {
+                    if (!Matches(l.Narration))
+                        narrationIssues.Add(new
+                        {
+                            source = "JournalsListing",
+                            jvid = (long?)null,
+                            accountNo = l.AccountNo,
+                            actual = l.Narration,
+                            expected = resolvedNarration
+                        });
+                }
+
+                foreach (var g in glRows)
+                {
+                    if (!Matches(g.TransDescript))
+                        narrationIssues.Add(new
+                        {
+                            source = "Gltransactions",
+                            jvid = (long?)null,
+                            accountNo = g.DrAccNo ?? g.CrAccNo,
+                            actual = g.TransDescript,
+                            expected = resolvedNarration
+                        });
+                }
+
+                // If GL rows exist for this VNO but none matched the narration,
+                // the journal group is missing its GL posting → that's a validation failure.
+                var glRowsForVno = await _context.Gltransactions
+                    .Where(g => g.DocumentNo == resolvedVno)
+                    .CountAsync();
+
+                if (glRowsForVno > 0 && glRows.Count == 0)
+                {
+                    narrationIssues.Add(new
+                    {
+                        source = "Gltransactions",
+                        jvid = (long?)null,
+                        accountNo = (string?)null,
+                        actual = (string?)null,
+                        expected = resolvedNarration,
+                        note = $"Voucher '{resolvedVno}' has {glRowsForVno} GL row(s) but none with TransDescript = '{resolvedNarration}'."
+                    });
+                }
+
+                bool narrationValid = narrationIssues.Count == 0;
+
+                // ------------------------------------------------------------
+                // STEP 4 — sibling journals under the same VNO (informational)
+                // ------------------------------------------------------------
+                var siblingJournals = await _context.Journals
+                    .Where(j => j.VNO == resolvedVno
+                             && (j.NARATION == null || j.NARATION.Trim().ToLower() != narrationLower))
+                    .GroupBy(j => (j.NARATION ?? string.Empty).Trim())
+                    .Select(grp => new
+                    {
+                        narration = grp.Key,
+                        count = grp.Count(),
+                        debit = grp.Where(x => x.TRANSTYPE == "DR").Sum(x => x.AMOUNT ?? 0),
+                        credit = grp.Where(x => x.TRANSTYPE == "CR").Sum(x => x.AMOUNT ?? 0)
+                    })
+                    .ToListAsync();
+
+                // ------------------------------------------------------------
+                // STEP 5 — totals + response
+                // ------------------------------------------------------------
                 var dr = journals.Where(j => j.TRANSTYPE == "DR").Sum(j => j.AMOUNT ?? 0);
                 var cr = journals.Where(j => j.TRANSTYPE == "CR").Sum(j => j.AMOUNT ?? 0);
+
+                bool balanced = Math.Abs(dr - cr) <= 0.01m;
+
+                string? blockingMessage = null;
+                if (!narrationValid)
+                    blockingMessage = $"Narration mismatch across Journals / JournalsListing / Gltransactions " +
+                                      $"for voucher '{resolvedVno}' and narration '{resolvedNarration}'. " +
+                                      $"Reverse and delete are blocked until the data is corrected.";
+                else if (!balanced)
+                    blockingMessage = $"Journal group is not balanced. DR={dr:N2}, CR={cr:N2}.";
+
+                var first = journals.First();
 
                 return Json(new
                 {
                     success = true,
-                    // Echo which VNO was actually resolved so the UI can show it
-                    matchedBy = resolvedVno.Equals(term, StringComparison.OrdinalIgnoreCase) ? "VNO" : "TransactionNo",
+                    narrationValid,
+                    balanced,
+                    blockingMessage,
+                    matchedBy,
                     resolvedVoucherNo = resolvedVno,
+                    resolvedNarration,
+                    searchedTransactionNo = term,
                     journal = new
                     {
-                        voucherNo = first.VNO,
-                        // The searched transaction number (if any) is echoed back too,
-                        // but the main identifier is always the VNO.
-                        searchedTransactionNo = term,
+                        voucherNo = resolvedVno,
+                        narration = resolvedNarration,
                         voucherDate = first.TRANSDATE?.ToString("yyyy-MM-dd HH:mm"),
-                        narration = first.NARATION,
                         memberNo = first.MEMBERNO,
                         loanNo = first.Loanno,
                         companyCode = first.CompanyCode,
@@ -531,16 +702,60 @@ namespace EasyBlockSupport.Controllers
                         createdBy = first.AUDITID,
                         totalDebit = dr,
                         totalCredit = cr,
+                        balanced,
                         entryCount = journals.Count,
+                        listingCount = listings.Count,
+                        glRowCount = glRows.Count,
+
                         lines = journals.Select(j => new
                         {
                             jvid = j.JVID,
-                            transactionNo = j.Transactionno,       // per-row, for the table
+                            transactionNo = j.Transactionno,
                             accountNo = j.ACCNO,
                             accountName = j.NAME,
                             narration = j.NARATION,
                             debit = j.TRANSTYPE == "DR" ? (j.AMOUNT ?? 0) : 0,
                             credit = j.TRANSTYPE == "CR" ? (j.AMOUNT ?? 0) : 0
+                        }),
+
+                        listingLines = listings.Select(l => new
+                        {
+                            voucherNo = l.VoucherNo,
+                            accountNo = l.AccountNo,
+                            accountName = l.AccountName,
+                            narration = l.Narration,
+                            memberNo = l.MemberNo,
+                            shareType = l.ShareType,
+                            loanNo = l.LoanNo,
+                            amountDr = l.AmountDr,
+                            amountCr = l.AmountCr,
+                            amount = l.Amount,
+                            transType = l.TransType,
+                            transactionNo = l.TransactionNo,
+                            transDate = l.TransDate?.ToString("yyyy-MM-dd HH:mm")
+                        }),
+
+                        glLines = glRows.Select(g => new
+                        {
+                            transDate = g.TransDate.ToString("yyyy-MM-dd HH:mm"),
+                            drAccNo = g.DrAccNo,
+                            crAccNo = g.CrAccNo,
+                            amount = g.Amount,
+                            documentNo = g.DocumentNo,
+                            transactionNo = g.TransactionNo,
+                            source = g.Source,
+                            description = g.TransDescript,
+                            narrationMatches = Matches(g.TransDescript)
+                        }),
+
+                        narrationIssues,
+
+                        siblingJournals = siblingJournals.Select(s => new
+                        {
+                            narration = s.narration,
+                            count = s.count,
+                            debit = s.debit,
+                            credit = s.credit
                         })
                     }
                 });
@@ -554,13 +769,18 @@ namespace EasyBlockSupport.Controllers
 
         [HttpPost]
         [ValidateAntiForgeryToken]
-        public async Task<IActionResult> ConfirmReverseJournal(string voucherNo, string reason)
+        public async Task<IActionResult> ConfirmReverseJournal(string voucherNo, string narration, string reason)
         {
             try
             {
-               if (string.IsNullOrWhiteSpace(voucherNo))
+                if (string.IsNullOrWhiteSpace(voucherNo))
                 {
                     TempData["ErrorMessage"] = "Voucher number is required.";
+                    return RedirectToAction("JournalActions");
+                }
+                if (string.IsNullOrWhiteSpace(narration))
+                {
+                    TempData["ErrorMessage"] = "Narration is required to identify the exact journal group.";
                     return RedirectToAction("JournalActions");
                 }
                 if (string.IsNullOrWhiteSpace(reason))
@@ -572,14 +792,16 @@ namespace EasyBlockSupport.Controllers
                 var companyCode = GetUserCompanyCode();
                 var userId = User.Identity?.Name ?? "SYSTEM";
 
-                var result = await _functionService.ReverseJournalAsync(voucherNo, companyCode, userId, reason);
+                var result = await _functionService.ReverseJournalAsync(
+                    voucherNo, narration, companyCode, userId, reason);
 
                 TempData["SuccessMessage"] = result.Message;
                 return RedirectToAction("JournalActions");
             }
             catch (InvalidOperationException ex)
             {
-                _logger.LogWarning(ex, "Reverse refused for journal {Voucher}", voucherNo);
+                _logger.LogWarning(ex, "Reverse refused for journal {Voucher} / {Narration}: {Message}",
+                    voucherNo, narration, ex.Message);
                 TempData["ErrorMessage"] = ex.Message;
                 return RedirectToAction("JournalActions");
             }
@@ -593,13 +815,18 @@ namespace EasyBlockSupport.Controllers
 
         [HttpPost]
         [ValidateAntiForgeryToken]
-        public async Task<IActionResult> ConfirmDeleteJournal(string voucherNo, string reason)
+        public async Task<IActionResult> ConfirmDeleteJournal(string voucherNo, string narration, string reason)
         {
             try
             {
                 if (string.IsNullOrWhiteSpace(voucherNo))
                 {
                     TempData["ErrorMessage"] = "Voucher number is required.";
+                    return RedirectToAction("JournalActions");
+                }
+                if (string.IsNullOrWhiteSpace(narration))
+                {
+                    TempData["ErrorMessage"] = "Narration is required to identify the exact journal group.";
                     return RedirectToAction("JournalActions");
                 }
                 if (string.IsNullOrWhiteSpace(reason))
@@ -611,14 +838,16 @@ namespace EasyBlockSupport.Controllers
                 var companyCode = GetUserCompanyCode();
                 var userId = User.Identity?.Name ?? "SYSTEM";
 
-                var result = await _functionService.DeleteJournalAsync(voucherNo, companyCode, userId, reason);
+                var result = await _functionService.DeleteJournalAsync(
+                    voucherNo, narration, companyCode, userId, reason);
 
                 TempData["SuccessMessage"] = result.Message;
                 return RedirectToAction("JournalActions");
             }
             catch (InvalidOperationException ex)
             {
-                _logger.LogWarning(ex, "Delete refused for journal {Voucher}", voucherNo);
+                _logger.LogWarning(ex, "Delete refused for journal {Voucher} / {Narration}: {Message}",
+                    voucherNo, narration, ex.Message);
                 TempData["ErrorMessage"] = ex.Message;
                 return RedirectToAction("JournalActions");
             }
@@ -629,6 +858,8 @@ namespace EasyBlockSupport.Controllers
                 return RedirectToAction("JournalActions");
             }
         }
+
+
 
         // ============================================================
         // MEMBER DELETION
@@ -742,6 +973,169 @@ namespace EasyBlockSupport.Controllers
                 _logger.LogError(ex, "Unexpected error deleting member {Id}", memberId);
                 TempData["ErrorMessage"] = "An unexpected error occurred while deleting the member.";
                 return RedirectToAction("DeleteMemberIndex");
+            }
+        }
+
+        // ============================================================
+        // MEMBER NUMBER UPDATE
+        // ============================================================
+
+        [HttpGet]
+        public IActionResult UpdateMemberNoIndex()
+        {
+            // Render the search page. The company code is taken from the
+            // logged-in user, NOT from the query string.
+            return View();
+        }
+
+        /// <summary>
+        /// AJAX: list members in the logged-in SACCO that match the search term.
+        /// Used by the search box on the Update Member No page.
+        /// </summary>
+        [HttpGet]
+        public async Task<IActionResult> SearchMembersForNumberUpdate(string? searchTerm)
+        {
+            try
+            {
+                var companyCode = GetUserCompanyCode();
+                var results = await _functionService
+                    .SearchMembersForNumberUpdateAsync(companyCode, searchTerm);
+
+                return Json(new
+                {
+                    success = true,
+                    companyCode,
+                    members = results.Select(m => new
+                    {
+                        id = m.Id,
+                        memberNo = m.MemberNo,
+                        fullName = m.FullName,
+                        idno = m.Idno,
+                        mobileNo = m.MobileNo,
+                        email = m.Email,
+                        employer = m.Employer,
+                        membershipType = m.MembershipType,
+                        status = m.Status,
+                        applicDate = m.ApplicDate?.ToString("yyyy-MM-dd"),
+                        effectDate = m.EffectDate?.ToString("yyyy-MM-dd")
+                    })
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error searching members for number update");
+                return Json(new { success = false, message = "Error: " + ex.Message });
+            }
+        }
+
+        /// <summary>
+        /// AJAX: load a single member by exact member number, with dependency
+        /// counts so the UI can warn about the blast radius before editing.
+        /// </summary>
+        [HttpGet]
+        public async Task<IActionResult> GetMemberForNumberUpdate(string memberNo)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(memberNo))
+                    return Json(new { success = false, message = "Member number is required." });
+
+                var companyCode = GetUserCompanyCode();
+                var member = await _functionService
+                    .GetMemberByNoForUpdateAsync(memberNo, companyCode);
+
+                if (member == null)
+                    return Json(new { success = false, message = $"No member found with member number '{memberNo}' in your SACCO." });
+
+                return Json(new
+                {
+                    success = true,
+                    member = new
+                    {
+                        id = member.Id,
+                        memberNo = member.MemberNo,
+                        fullName = member.FullName,
+                        idno = member.Idno,
+                        email = member.Email,
+                        mobileNo = member.MobileNo,
+                        employer = member.Employer,
+                        station = member.Station,
+                        companyCode = member.CompanyCode,
+                        membershipType = member.MembershipType,
+                        status = member.Status,
+                        applicDate = member.ApplicDate?.ToString("yyyy-MM-dd"),
+                        effectDate = member.EffectDate?.ToString("yyyy-MM-dd"),
+                        contributionCount = member.ContributionCount,
+                        shareRowCount = member.ShareRowCount,
+                        loanCount = member.LoanCount,
+                        nextOfKeenCount = member.NextOfKeenCount,
+                        hasWallet = member.HasWallet,
+                        walletAddress = member.WalletAddress,
+                        walletBalance = member.WalletBalance,
+                        references = member.References.Select(r => new
+                        {
+                            table = r.Table,
+                            count = r.Count
+                        })
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error loading member for number update");
+                return Json(new { success = false, message = "Error: " + ex.Message });
+            }
+        }
+
+        /// <summary>
+        /// POST: change the member number and cascade to every child table.
+        /// </summary>
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> ConfirmUpdateMemberNo(UpdateMemberNoRequestDTO request)
+        {
+            try
+            {
+                if (!ModelState.IsValid)
+                {
+                    TempData["ErrorMessage"] = "Please correct the highlighted fields.";
+                    return RedirectToAction("UpdateMemberNoIndex");
+                }
+
+                var companyCode = GetUserCompanyCode();
+                var userId = User.Identity?.Name ?? "SYSTEM";
+
+                var result = await _functionService
+                    .UpdateMemberNumberAsync(request, companyCode, userId);
+
+                TempData["SuccessMessage"] = result.Message;
+                TempData["MemberNoUpdateInfo"] = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    oldMemberNo = result.OldMemberNo,
+                    newMemberNo = result.NewMemberNo,
+                    blockchainTxId = result.BlockchainTxId,
+                    rowsUpdated = result.RowsUpdated
+                });
+
+                return RedirectToAction("UpdateMemberNoIndex");
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                _logger.LogWarning(ex, "Unauthorized member-number update attempt");
+                TempData["ErrorMessage"] = "You are not authorized to change member numbers.";
+                return RedirectToAction("UpdateMemberNoIndex");
+            }
+            catch (InvalidOperationException ex)
+            {
+                _logger.LogWarning(ex, "Member-number update refused: {Message}", ex.Message);
+                TempData["ErrorMessage"] = ex.Message;
+                return RedirectToAction("UpdateMemberNoIndex");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Unexpected error updating member number");
+                TempData["ErrorMessage"] = "An unexpected error occurred while updating the member number.";
+                return RedirectToAction("UpdateMemberNoIndex");
             }
         }
     }

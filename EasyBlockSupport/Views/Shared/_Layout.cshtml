@@ -463,6 +463,13 @@
                                     </a>
                                 </li>
 
+                                <li class="nav-item">
+                                    <a class="nav-link" asp-controller="Functions" asp-action="UpdateMemberNoIndex">
+                                        <i class="bi bi-person-vcard me-2"></i>
+                                        <p>Update Member Number</p>
+                                    </a>
+                                </li>
+
                                 @if (User.IsInRole("SuperAdmin") || User.IsInRole("Super Admin"))
                                 {
                                     <li class="nav-item">
@@ -526,7 +533,7 @@
                             </span> *@
                         </div>
                         <div class="col-md-4">
-                            <strong style="font-size:12px">Copyright &copy; @DateTime.Now.Year <a href="https://amtechafrica.com/">Powered By AmTech Technologies Ltd</a>.All rights reserved. </strong>
+                            <strong style="font-size:12px">Copyright &copy; @DateTime.Now.Year <a href="https://amtechafrica.com/">Powered By AmTech reeds Ltd</a>.All rights reserved. </strong>
                         </div>
                         <div class="col-md-4 text-end">
                             @* <span class="text-muted">

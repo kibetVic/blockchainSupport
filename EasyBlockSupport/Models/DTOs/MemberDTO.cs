@@ -276,4 +276,87 @@ namespace EasyBlockSupport.Models.DTOs
         public string? Remarks { get; set; }
         public string? InvitationToken { get; set; }
     }
+
+    /// <summary>
+    /// Returned by search — gives the caller enough info to confirm
+    /// they picked the right member before opening the edit panel.
+    /// </summary>
+    public class MemberForNumberUpdateDTO
+    {
+        public int Id { get; set; }
+        public string MemberNo { get; set; } = string.Empty;
+        public string FullName { get; set; } = string.Empty;
+        public string Idno { get; set; } = string.Empty;
+        public string? Email { get; set; }
+        public string? MobileNo { get; set; }
+        public string? Employer { get; set; }
+        public string? Station { get; set; }
+        public string CompanyCode { get; set; } = string.Empty;
+        public string? MembershipType { get; set; }
+        public string? Status { get; set; }
+        public DateTime? ApplicDate { get; set; }
+        public DateTime? EffectDate { get; set; }
+
+        // Dependency counts so the caller knows the blast radius
+        public int ContributionCount { get; set; }
+        public int ShareRowCount { get; set; }
+        public int LoanCount { get; set; }
+        public int NextOfKeenCount { get; set; }
+        public bool HasWallet { get; set; }
+        public string? WalletAddress { get; set; }
+        public decimal WalletBalance { get; set; }
+
+        /// <summary>
+        /// Every table that references this member by MemberNo.
+        /// Populated for the confirmation screen.
+        /// </summary>
+        public List<MemberNoReferenceDTO> References { get; set; } = new();
+        public bool HasTransactions { get; internal set; }
+    }
+
+    public class MemberNoReferenceDTO
+    {
+        public string Table { get; set; } = string.Empty;
+        public int Count { get; set; }
+    }
+
+    /// <summary>
+    /// POST payload from the edit form.
+    /// </summary>
+    public class UpdateMemberNoRequestDTO
+    {
+        [Required]
+        public int MemberId { get; set; }
+
+        [Required(ErrorMessage = "New member number is required.")]
+        [StringLength(50, MinimumLength = 1)]
+        [Display(Name = "New Member Number")]
+        public string NewMemberNo { get; set; } = string.Empty;
+
+        [Required(ErrorMessage = "A reason is required.")]
+        [StringLength(500)]
+        [Display(Name = "Reason for change")]
+        public string Reason { get; set; } = string.Empty;
+    }
+
+    /// <summary>
+    /// Result of the update.
+    /// </summary>
+    public class MemberNoUpdateResultDTO
+    {
+        public bool Success { get; set; }
+        public string Message { get; set; } = string.Empty;
+        public int MemberId { get; set; }
+        public string OldMemberNo { get; set; } = string.Empty;
+        public string NewMemberNo { get; set; } = string.Empty;
+        public string CompanyCode { get; set; } = string.Empty;
+        public string BlockchainTxId { get; set; } = string.Empty;
+        public DateTime UpdatedAt { get; set; }
+        public string UpdatedBy { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Per-table row counts that were updated as part of the change.
+        /// </summary>
+        public Dictionary<string, int> RowsUpdated { get; set; } = new();
+    }
 }

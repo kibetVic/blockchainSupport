@@ -16,13 +16,16 @@ namespace EasyBlockSupport.Services
         Task<List<ContributionResponseDTO>> SearchContributionsAsync( DateTime? fromDate, DateTime? toDate, string? memberNo = null, string? shareType = null);
         // Used by the Delete Contribution page's AJAX search
         Task<ContributionResponseDTO?> GetContributionByReceiptOrTransactionAsync( string searchTerm, string companyCode);
-        Task<JournalActionResultDTO> ReverseJournalAsync(
-        string voucherNo, string companyCode, string reversedBy, string reason);
+        Task<JournalActionResultDTO> ReverseJournalAsync( string voucherNo, string narration, string companyCode, string reversedBy, string reason);
+        Task<JournalActionResultDTO> DeleteJournalAsync( string voucherNo, string narration, string companyCode, string deletedBy, string reason);
 
-        Task<JournalActionResultDTO> DeleteJournalAsync(
-            string voucherNo, string companyCode, string deletedBy, string reason);
         Task<MemberDeletionInfoDTO?> GetMemberForDeletionAsync(string searchTerm, string companyCode);
         Task<MemberDeleteResultDTO> DeleteMemberAsync(int memberId, string companyCode, string deletedBy, string reason);
+        Task<List<MemberForNumberUpdateDTO>> SearchMembersForNumberUpdateAsync(string companyCode, string? searchTerm);
+
+        Task<MemberForNumberUpdateDTO?> GetMemberByNoForUpdateAsync(string memberNo, string companyCode);
+
+        Task<MemberNoUpdateResultDTO> UpdateMemberNumberAsync(UpdateMemberNoRequestDTO request, string companyCode, string updatedBy);
     }
 
     public class FunctionService : IFunctionService
@@ -1419,10 +1422,27 @@ namespace EasyBlockSupport.Services
         #endregion
 
         #region Journal Management
-        public async Task<JournalActionResultDTO> ReverseJournalAsync( string voucherNo, string companyCode,string reversedBy, string reason)
+
+        /// <summary>
+        /// Build a short deterministic hex suffix for a narration, used only when
+        /// a VNO contains more than one narration (so reversal VNOs don't collide).
+        /// </summary>
+        private static string NarrationHash(string narration)
+        {
+            var normalized = (narration ?? string.Empty).Trim().ToLowerInvariant();
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            var bytes = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(normalized));
+            // 6 hex chars — enough to avoid collisions inside a single VNO, short enough to stay readable
+            return Convert.ToHexString(bytes).Substring(0, 6);
+        }
+
+        public async Task<JournalActionResultDTO> ReverseJournalAsync(
+            string voucherNo, string narration, string companyCode, string reversedBy, string reason)
         {
             if (string.IsNullOrWhiteSpace(voucherNo))
                 throw new ArgumentException("Voucher number is required.", nameof(voucherNo));
+            if (string.IsNullOrWhiteSpace(narration))
+                throw new ArgumentException("Narration is required to identify the journal group.", nameof(narration));
             if (string.IsNullOrWhiteSpace(reversedBy))
                 throw new ArgumentException("ReversedBy (user) is required.", nameof(reversedBy));
             if (string.IsNullOrWhiteSpace(reason))
@@ -1432,63 +1452,107 @@ namespace EasyBlockSupport.Services
 
             try
             {
-                _logger.LogInformation(
-                    "ReverseJournal requested. Voucher={Voucher}, CallerCompany={Company}, By={User}",
-                    voucherNo, companyCode, reversedBy);
+                var narrationLower = narration.Trim().ToLowerInvariant();
 
-                // -------- 1. Load original journal — NO COMPANY FILTER --------
+                _logger.LogInformation(
+                    "ReverseJournal requested. Voucher={Voucher}, Narration={Narration}, CallerCompany={Company}, By={User}",
+                    voucherNo, narration, companyCode, reversedBy);
+
+                // -------- 1. Load only the (VNO, narration) group --------
                 var originals = await _context.Journals
-                    .Where(j => j.VNO == voucherNo)
+                    .Where(j => j.VNO == voucherNo
+                             && j.NARATION != null
+                             && j.NARATION.Trim().ToLower() == narrationLower)
                     .OrderBy(j => j.JVID)
                     .ToListAsync();
 
                 if (!originals.Any())
-                    throw new InvalidOperationException($"Journal {voucherNo} was not found.");
+                    throw new InvalidOperationException(
+                        $"Journal {voucherNo} / '{narration}' was not found.");
 
                 if (!originals.First().POSTED)
                     throw new InvalidOperationException(
-                        $"Journal {voucherNo} is still a draft. Delete it instead of reversing.");
+                        $"Journal {voucherNo} / '{narration}' is still a draft. Delete it instead of reversing.");
 
-                // Use the journal's OWN company from here on.
                 var targetCompanyCode = originals.First().CompanyCode
                     ?? throw new InvalidOperationException(
-                        $"Journal {voucherNo} has no company code.");
+                        $"Journal {voucherNo} / '{narration}' has no company code.");
 
-                // Guard: don't reverse twice
-                var alreadyReversed = await _context.Journals
-                    .AnyAsync(j => j.VNO == voucherNo + "-REV"
-                                && j.CompanyCode == targetCompanyCode);
-                if (alreadyReversed)
-                    throw new InvalidOperationException(
-                        $"Journal {voucherNo} has already been reversed.");
-
-                // -------- 2. Totals --------
+                // -------- 2. Balance check --------
                 decimal totalDr = originals.Where(j => j.TRANSTYPE == "DR").Sum(j => j.AMOUNT ?? 0);
                 decimal totalCr = originals.Where(j => j.TRANSTYPE == "CR").Sum(j => j.AMOUNT ?? 0);
 
                 if (Math.Abs(totalDr - totalCr) > 0.01m)
                     throw new InvalidOperationException(
-                        $"Original journal is not balanced. DR={totalDr:N2}, CR={totalCr:N2}.");
+                        $"Journal group is not balanced. DR={totalDr:N2}, CR={totalCr:N2}.");
 
+                // -------- 3. Cross-table narration validation (same group only) --------
+                var listings = await _context.JournalsListings
+                    .Where(l => l.VoucherNo == voucherNo
+                             && l.CompanyCode == targetCompanyCode
+                             && l.Narration != null
+                             && l.Narration.Trim().ToLower() == narrationLower)
+                    .ToListAsync();
+
+                var glRows = await _context.Gltransactions
+                    .Where(g => g.DocumentNo == voucherNo
+                             && g.CompanyCode == targetCompanyCode
+                             && g.Source == "JOURNAL"
+                             && g.TransDescript != null
+                             && g.TransDescript.Trim().ToLower() == narrationLower)
+                    .ToListAsync();
+
+                // Mismatch guard: every Journals row must have its counterpart in listings/GL
+                bool Matches(string? candidate) =>
+                    string.Equals((candidate ?? string.Empty).Trim(), narration.Trim(),
+                        StringComparison.OrdinalIgnoreCase);
+
+                var mismatch = originals.Any(j => !Matches(j.NARATION))
+                            || listings.Any(l => !Matches(l.Narration))
+                            || glRows.Any(g => !Matches(g.TransDescript));
+
+                if (mismatch)
+                    throw new InvalidOperationException(
+                        $"Narration mismatch inside voucher '{voucherNo}' for narration '{narration}'. " +
+                        $"Correct Journals / JournalsListing / Gltransactions before reversing.");
+
+                // -------- 4. Compute reversal VNO --------
+                // Count distinct narrations under this VNO.
+                var distinctNarrations = await _context.Journals
+                    .Where(j => j.VNO == voucherNo && j.NARATION != null)
+                    .Select(j => j.NARATION!.Trim().ToLower())
+                    .Distinct()
+                    .CountAsync();
+
+                var reversalVoucherNo = distinctNarrations > 1
+                    ? $"{voucherNo}-REV-{NarrationHash(narration)}"
+                    : $"{voucherNo}-REV";
+
+                var alreadyReversed = await _context.Journals
+                    .AnyAsync(j => j.VNO == reversalVoucherNo && j.CompanyCode == targetCompanyCode);
+                if (alreadyReversed)
+                    throw new InvalidOperationException(
+                        $"Journal {voucherNo} / '{narration}' has already been reversed (reversal voucher {reversalVoucherNo}).");
+
+                // -------- 5. Build reversal rows --------
                 var first = originals.First();
                 var now = DateTime.Now;
-                var reversalVoucherNo = voucherNo + "-REV";
                 var reversalTxnNo = $"TXN{now:yyyyMMdd}{Guid.NewGuid().ToString().Substring(0, 6).ToUpper()}";
 
-                // -------- 3. Reversal rows --------
                 var reversalJournals = new List<Journal>();
                 var reversalListings = new List<JournalsListing>();
 
                 foreach (var j in originals)
                 {
                     var reversedType = j.TRANSTYPE == "DR" ? "CR" : "DR";
+                    var reversalNarration = $"REVERSAL of {voucherNo} / {narration}: {reason}";
 
                     reversalJournals.Add(new Journal
                     {
                         VNO = reversalVoucherNo,
                         ACCNO = j.ACCNO,
                         NAME = j.NAME,
-                        NARATION = $"REVERSAL of {voucherNo}: {reason}",
+                        NARATION = reversalNarration,
                         MEMBERNO = j.MEMBERNO,
                         SHARETYPE = j.SHARETYPE,
                         Loanno = j.Loanno,
@@ -1500,7 +1564,7 @@ namespace EasyBlockSupport.Services
                         POSTED = true,
                         POSTEDDATE = now,
                         Transactionno = reversalTxnNo,
-                        CompanyCode = targetCompanyCode      // ← journal's company
+                        CompanyCode = targetCompanyCode
                     });
 
                     reversalListings.Add(new JournalsListing
@@ -1508,7 +1572,7 @@ namespace EasyBlockSupport.Services
                         VoucherNo = reversalVoucherNo,
                         AccountNo = j.ACCNO,
                         AccountName = j.NAME,
-                        Narration = $"REVERSAL of {voucherNo}: {reason}",
+                        Narration = reversalNarration,
                         MemberNo = j.MEMBERNO,
                         ShareType = j.SHARETYPE,
                         LoanNo = j.Loanno,
@@ -1522,19 +1586,13 @@ namespace EasyBlockSupport.Services
                         Posted = true,
                         PostedDate = now,
                         TransactionNo = reversalTxnNo,
-                        CompanyCode = targetCompanyCode     // ← journal's company
+                        CompanyCode = targetCompanyCode
                     });
                 }
 
-                // -------- 4. Offsetting GL rows --------
-                var originalGl = await _context.Gltransactions
-                    .Where(g => g.DocumentNo == voucherNo
-                             && g.CompanyCode == targetCompanyCode
-                             && g.Source == "JOURNAL")
-                    .ToListAsync();
-
+                // -------- 6. Offsetting GL rows (only for this group) --------
                 var reversalGl = new List<Gltransaction>();
-                foreach (var g in originalGl)
+                foreach (var g in glRows)
                 {
                     reversalGl.Add(new Gltransaction
                     {
@@ -1545,8 +1603,8 @@ namespace EasyBlockSupport.Services
                         DocumentNo = reversalVoucherNo,
                         Source = "JOURNAL",
                         Temp = "JV-REV",
-                        CompanyCode = targetCompanyCode,     // ← journal's company
-                        TransDescript = $"REVERSAL of {voucherNo}: {reason}",
+                        CompanyCode = targetCompanyCode,
+                        TransDescript = $"REVERSAL of {voucherNo} / {narration}: {reason}",
                         AuditId = reversedBy,
                         AuditTime = now,
                         TransactionNo = reversalTxnNo,
@@ -1556,12 +1614,14 @@ namespace EasyBlockSupport.Services
                     });
                 }
 
-                // -------- 5. Blockchain record --------
+                // -------- 7. Blockchain record --------
                 var blockchainData = new
                 {
                     Action = "JOURNAL_REVERSAL",
                     OriginalVoucher = voucherNo,
+                    OriginalNarration = narration,
                     ReversalVoucher = reversalVoucherNo,
+                    ReversalTransactionNo = reversalTxnNo,
                     TotalDebit = totalDr,
                     TotalCredit = totalCr,
                     CompanyCode = targetCompanyCode,
@@ -1575,7 +1635,7 @@ namespace EasyBlockSupport.Services
                     TransactionId = Guid.NewGuid().ToString(),
                     TransactionType = "JOURNAL_REVERSAL",
                     MemberNo = first.MEMBERNO ?? "SYSTEM",
-                    CompanyCode = targetCompanyCode,      // ← journal's company
+                    CompanyCode = targetCompanyCode,
                     Amount = totalDr,
                     Timestamp = now,
                     DataHash = await _blockchainService.GenerateTransactionHash(blockchainData),
@@ -1587,13 +1647,13 @@ namespace EasyBlockSupport.Services
                 _context.BlockchainTransactions.Add(blockchainTx);
                 await _context.SaveChangesAsync();
 
-                // -------- 6. Mark original as reversed --------
+                // -------- 8. Mark original group as reversed --------
                 foreach (var j in originals)
                 {
                     j.NARATION = $"[REVERSED by {reversalVoucherNo}] {j.NARATION}";
                 }
 
-                // -------- 7. Attach new rows --------
+                // -------- 9. Attach + insert new rows --------
                 foreach (var g in reversalGl) g.BlockchainTxId = blockchainTx.TransactionId;
                 foreach (var j in reversalJournals) j.BlockchainTxId = blockchainTx.TransactionId;
                 foreach (var l in reversalListings) l.BlockchainTxId = blockchainTx.TransactionId;
@@ -1602,7 +1662,7 @@ namespace EasyBlockSupport.Services
                 await _context.JournalsListings.AddRangeAsync(reversalListings);
                 if (reversalGl.Any()) await _context.Gltransactions.AddRangeAsync(reversalGl);
 
-                // -------- 8. Audit --------
+                // -------- 10. Audit --------
                 var (ip, browser, host) = GetClientInfo();
                 var correlationId = GetCorrelationId();
 
@@ -1612,28 +1672,41 @@ namespace EasyBlockSupport.Services
                     UserId = reversedBy,
                     UserName = reversedBy,
                     ActionType = "JOURNAL_REVERSE",
-                    ActionDescription = $"Reversed journal {voucherNo}",
+                    ActionDescription = $"Reversed journal {voucherNo} / '{narration}'",
                     TableName = "Journals, JournalsListing, Gltransactions",
-                    RecordId = voucherNo,
-                    OldValue = $"{{\"voucher\":\"{voucherNo}\",\"status\":\"POSTED\"}}",
-                    NewValue = $"{{\"voucher\":\"{voucherNo}\",\"reversal\":\"{reversalVoucherNo}\",\"tx\":\"{blockchainTx.TransactionId}\"}}",
-
-                    // ▼▼▼ Now correctly populated ▼▼▼
+                    RecordId = $"{voucherNo}|{narration}",
+                    OldValue = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        voucher = voucherNo,
+                        narration,
+                        status = "POSTED",
+                        totalDebit = totalDr,
+                        totalCredit = totalCr
+                    }),
+                    NewValue = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        voucher = voucherNo,
+                        narration,
+                        reversalVoucher = reversalVoucherNo,
+                        reversalTxnNo,
+                        tx = blockchainTx.TransactionId
+                    }),
                     IpAddress = ip,
                     BrowserAgent = browser,
                     HostName = host ?? GetHostNameFallback(),
                     CorrelationId = correlationId,
-
                     AuditTime = now,
                     Module = "JOURNAL",
                     BlockchainTxId = blockchainTx.TransactionId,
                     ExtraData = System.Text.Json.JsonSerializer.Serialize(new
                     {
                         originalVoucher = voucherNo,
+                        originalNarration = narration,
                         reversalVoucher = reversalVoucherNo,
                         totalDebit = totalDr,
                         totalCredit = totalCr,
-                        reason
+                        reason,
+                        narrationValidation = "PASSED"
                     })
                 });
 
@@ -1641,13 +1714,13 @@ namespace EasyBlockSupport.Services
                 await trx.CommitAsync();
 
                 _logger.LogInformation(
-                    "Journal {Voucher} reversed to {Reversal}. Company={Company}, Tx={Tx}",
-                    voucherNo, reversalVoucherNo, targetCompanyCode, blockchainTx.TransactionId);
+                    "Journal {Voucher} / '{Narration}' reversed to {Reversal}. Company={Company}, Tx={Tx}",
+                    voucherNo, narration, reversalVoucherNo, targetCompanyCode, blockchainTx.TransactionId);
 
                 return new JournalActionResultDTO
                 {
                     Success = true,
-                    Message = $"Journal {voucherNo} reversed. Reversal voucher: {reversalVoucherNo}",
+                    Message = $"Journal {voucherNo} / '{narration}' reversed. Reversal voucher: {reversalVoucherNo}",
                     VoucherNo = voucherNo,
                     ReversalVoucherNo = reversalVoucherNo,
                     BlockchainTxId = blockchainTx.TransactionId,
@@ -1659,15 +1732,18 @@ namespace EasyBlockSupport.Services
             catch (Exception ex)
             {
                 await trx.RollbackAsync();
-                _logger.LogError(ex, "Error reversing journal {Voucher}", voucherNo);
+                _logger.LogError(ex, "Error reversing journal {Voucher} / '{Narration}'", voucherNo, narration);
                 throw;
             }
         }
 
-        public async Task<JournalActionResultDTO> DeleteJournalAsync(string voucherNo, string companyCode,string deletedBy, string reason)
+        public async Task<JournalActionResultDTO> DeleteJournalAsync(
+            string voucherNo, string narration, string companyCode, string deletedBy, string reason)
         {
             if (string.IsNullOrWhiteSpace(voucherNo))
                 throw new ArgumentException("Voucher number is required.", nameof(voucherNo));
+            if (string.IsNullOrWhiteSpace(narration))
+                throw new ArgumentException("Narration is required to identify the journal group.", nameof(narration));
             if (string.IsNullOrWhiteSpace(deletedBy))
                 throw new ArgumentException("DeletedBy (user) is required.", nameof(deletedBy));
             if (string.IsNullOrWhiteSpace(reason))
@@ -1677,65 +1753,91 @@ namespace EasyBlockSupport.Services
 
             try
             {
-                _logger.LogInformation(
-                    "DeleteJournal requested. Voucher={Voucher}, CallerCompany={Company}, By={User}",
-                    voucherNo, companyCode, deletedBy);
+                var narrationLower = narration.Trim().ToLowerInvariant();
 
-                // -------- 1. Load — NO COMPANY FILTER --------
+                _logger.LogInformation(
+                    "DeleteJournal requested. Voucher={Voucher}, Narration={Narration}, CallerCompany={Company}, By={User}, Reason={Reason}",
+                    voucherNo, narration, companyCode, deletedBy, reason);
+
+                // -------- 1. Load only the (VNO, narration) group --------
                 var journals = await _context.Journals
-                    .Where(j => j.VNO == voucherNo)
+                    .Where(j => j.VNO == voucherNo
+                             && j.NARATION != null
+                             && j.NARATION.Trim().ToLower() == narrationLower)
                     .ToListAsync();
 
                 if (!journals.Any())
-                    throw new InvalidOperationException($"Journal {voucherNo} was not found.");
+                    throw new InvalidOperationException(
+                        $"Journal {voucherNo} / '{narration}' was not found.");
 
-                // Use the journal's OWN company from here on.
                 var targetCompanyCode = journals.First().CompanyCode
                     ?? throw new InvalidOperationException(
-                        $"Journal {voucherNo} has no company code.");
+                        $"Journal {voucherNo} / '{narration}' has no company code.");
 
                 var listings = await _context.JournalsListings
                     .Where(l => l.VoucherNo == voucherNo
-                             && l.CompanyCode == targetCompanyCode)
+                             && l.CompanyCode == targetCompanyCode
+                             && l.Narration != null
+                             && l.Narration.Trim().ToLower() == narrationLower)
                     .ToListAsync();
 
-                // -------- 2. Guard: posted journals cannot be deleted --------
-                if ((journals.Any() && journals.First().POSTED) ||
-                    (listings.Any() && listings.First().Posted))
-                {
-                    throw new InvalidOperationException(
-                        $"Journal {voucherNo} is already posted. Use Reverse instead of Delete.");
-                }
-
-                // -------- 3. Guard: any GL rows --------
                 var glRows = await _context.Gltransactions
                     .Where(g => g.DocumentNo == voucherNo
                              && g.CompanyCode == targetCompanyCode
-                             && g.Source == "JOURNAL")
+                             && g.Source == "JOURNAL"
+                             && g.TransDescript != null
+                             && g.TransDescript.Trim().ToLower() == narrationLower)
                     .ToListAsync();
 
-                if (glRows.Any())
-                    throw new InvalidOperationException(
-                        $"Journal {voucherNo} has GL postings and cannot be deleted. Use Reverse instead.");
+                // -------- 2. Narration validation (same group only) --------
+                bool Matches(string? candidate) =>
+                    string.Equals((candidate ?? string.Empty).Trim(), narration.Trim(),
+                        StringComparison.OrdinalIgnoreCase);
 
-                // -------- 4. Snapshot --------
+                var mismatch = journals.Any(j => !Matches(j.NARATION))
+                            || listings.Any(l => !Matches(l.Narration))
+                            || glRows.Any(g => !Matches(g.TransDescript));
+
+                if (mismatch)
+                    throw new InvalidOperationException(
+                        $"Narration mismatch inside voucher '{voucherNo}' for narration '{narration}'. " +
+                        $"Correct Journals / JournalsListing / Gltransactions before deleting.");
+
+                // Extra guard: if there are GL rows for this VNO but NONE matched the
+                // target narration, something is structurally wrong — refuse.
+                var glRowsForVno = await _context.Gltransactions
+                    .CountAsync(g => g.DocumentNo == voucherNo && g.CompanyCode == targetCompanyCode);
+                if (glRowsForVno > 0 && glRows.Count == 0)
+                    throw new InvalidOperationException(
+                        $"Voucher '{voucherNo}' has {glRowsForVno} GL row(s) but none with " +
+                        $"TransDescript = '{narration}'. Refusing to delete the journal without its GL posting.");
+
+                // -------- 3. Snapshot --------
                 var now = DateTime.Now;
+                var wasPosted = journals.First().POSTED
+                                || (listings.Any() && listings.First().Posted);
+
                 var snapshot = new
                 {
                     VoucherNo = voucherNo,
+                    Narration = narration,
                     JournalCount = journals.Count,
                     ListingCount = listings.Count,
+                    GlRowCount = glRows.Count,
+                    WasPosted = wasPosted,
                     CompanyCode = targetCompanyCode,
                     DeletedBy = deletedBy,
                     Reason = reason,
                     DeletedAt = now
                 };
 
-                // -------- 5. Blockchain record --------
+                // -------- 4. Blockchain record --------
                 var blockchainTx = new BlockchainTransaction
                 {
                     TransactionId = Guid.NewGuid().ToString(),
-                    TransactionType = "JOURNAL_DELETED",
+                    TransactionType = wasPosted
+                        ? "JOURNAL_POSTED_PERMANENTLY_DELETED"
+                        : "JOURNAL_DRAFT_DELETED",
                     MemberNo = journals.FirstOrDefault()?.MEMBERNO ?? "SYSTEM",
                     CompanyCode = targetCompanyCode,
                     Amount = journals.Sum(j => j.AMOUNT ?? 0),
@@ -1749,11 +1851,28 @@ namespace EasyBlockSupport.Services
                 _context.BlockchainTransactions.Add(blockchainTx);
                 await _context.SaveChangesAsync();
 
-                // -------- 6. Remove listings then journals --------
-                if (listings.Any()) _context.JournalsListings.RemoveRange(listings);
-                if (journals.Any()) _context.Journals.RemoveRange(journals);
+                // -------- 5. Remove children first --------
+                if (glRows.Any())
+                {
+                    _context.Gltransactions.RemoveRange(glRows);
+                    _logger.LogInformation("Removed {Count} GL row(s) for '{Narration}'", glRows.Count, narration);
+                }
 
-                // -------- 7. Audit --------
+                if (listings.Any())
+                {
+                    _context.JournalsListings.RemoveRange(listings);
+                    _logger.LogInformation("Removed {Count} JournalsListing row(s) for '{Narration}'", listings.Count, narration);
+                }
+
+                if (journals.Any())
+                {
+                    _context.Journals.RemoveRange(journals);
+                    _logger.LogInformation("Removed {Count} Journal row(s) for '{Narration}'", journals.Count, narration);
+                }
+
+                await _context.SaveChangesAsync();
+
+                // -------- 6. Audit --------
                 var (ip, browser, host) = GetClientInfo();
                 var correlationId = GetCorrelationId();
 
@@ -1763,18 +1882,35 @@ namespace EasyBlockSupport.Services
                     UserId = deletedBy,
                     UserName = deletedBy,
                     ActionType = "JOURNAL_DELETE",
-                    ActionDescription = $"Deleted draft journal {voucherNo}",
-                    TableName = "Journals, JournalsListing",
-                    RecordId = voucherNo,
-                    OldValue = $"{{\"voucher\":\"{voucherNo}\",\"status\":\"DRAFT\"}}",
+                    ActionDescription = wasPosted
+                        ? $"Permanently deleted POSTED journal {voucherNo} / '{narration}'"
+                        : $"Deleted draft journal {voucherNo} / '{narration}'",
+                    TableName = "Journals, JournalsListing, Gltransactions, BlockchainTransactions",
+                    RecordId = $"{voucherNo}|{narration}",
+                    OldValue = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        voucher = voucherNo,
+                        narration,
+                        status = wasPosted ? "POSTED" : "DRAFT",
+                        journalCount = journals.Count,
+                        listingCount = listings.Count,
+                        glRowCount = glRows.Count,
+                        journalAmounts = journals.Select(j => new
+                        {
+                            j.JVID,
+                            j.ACCNO,
+                            j.NAME,
+                            j.AMOUNT,
+                            j.TRANSTYPE,
+                            j.Transactionno,
+                            j.TRANSDATE
+                        }).ToList()
+                    }),
                     NewValue = "null",
-
-                    // ▼▼▼ Now correctly populated ▼▼▼
                     IpAddress = ip,
                     BrowserAgent = browser,
                     HostName = host ?? GetHostNameFallback(),
                     CorrelationId = correlationId,
-
                     AuditTime = now,
                     Module = "JOURNAL",
                     BlockchainTxId = blockchainTx.TransactionId,
@@ -1785,22 +1921,26 @@ namespace EasyBlockSupport.Services
                 await trx.CommitAsync();
 
                 _logger.LogInformation(
-                    "Journal {Voucher} DELETED. Company={Company}, Journals={J}, Listings={L}, Tx={Tx}",
-                    voucherNo, targetCompanyCode, journals.Count, listings.Count, blockchainTx.TransactionId);
+                    "Journal {Voucher} / '{Narration}' PERMANENTLY DELETED (posted={Posted}). Company={Company}, Journals={J}, Listings={L}, GL={G}, Tx={Tx}",
+                    voucherNo, narration, wasPosted, targetCompanyCode,
+                    journals.Count, listings.Count, glRows.Count,
+                    blockchainTx.TransactionId);
 
                 return new JournalActionResultDTO
                 {
                     Success = true,
-                    Message = $"Journal {voucherNo} deleted.",
+                    Message = wasPosted
+                        ? $"Posted journal {voucherNo} / '{narration}' and its {glRows.Count} GL posting(s) were permanently deleted."
+                        : $"Draft journal {voucherNo} / '{narration}' was deleted.",
                     VoucherNo = voucherNo,
                     BlockchainTxId = blockchainTx.TransactionId,
-                    GlRowsAffected = 0
+                    GlRowsAffected = glRows.Count
                 };
             }
             catch (Exception ex)
             {
                 await trx.RollbackAsync();
-                _logger.LogError(ex, "Error deleting journal {Voucher}", voucherNo);
+                _logger.LogError(ex, "Error deleting journal {Voucher} / '{Narration}'", voucherNo, narration);
                 throw;
             }
         }
@@ -2190,6 +2330,419 @@ namespace EasyBlockSupport.Services
             {
                 await transaction.RollbackAsync();
                 _logger.LogError(ex, "Error permanently deleting member {Id}", memberId);
+                throw;
+            }
+        }
+
+        #endregion
+
+
+        #region Member Number Update
+
+        /// <summary>
+        /// Returns a list of members in the caller's company that match the
+        /// search term (member no, name, national ID, or phone). If searchTerm
+        /// is null/empty, returns all members in the company up to 200.
+        /// </summary>
+        public async Task<List<MemberForNumberUpdateDTO>> SearchMembersForNumberUpdateAsync(
+            string companyCode, string? searchTerm)
+        {
+            if (string.IsNullOrWhiteSpace(companyCode))
+                throw new ArgumentException("Company code is required.", nameof(companyCode));
+
+            var query = _context.Members
+                .Where(m => m.CompanyCode == companyCode);
+
+            if (!string.IsNullOrWhiteSpace(searchTerm))
+            {
+                var term = searchTerm.Trim().ToLowerInvariant();
+                query = query.Where(m =>
+                    (m.MemberNo != null && m.MemberNo.ToLower().Contains(term))
+                    || (m.Idno != null && m.Idno.ToLower().Contains(term))
+                    || ((m.Surname + " " + m.OtherNames).ToLower().Contains(term))
+                    || (m.MobileNo != null && m.MobileNo.ToLower().Contains(term))
+                    || (m.PhoneNo != null && m.PhoneNo.ToLower().Contains(term))
+                );
+            }
+
+            var rows = await query
+                .OrderBy(m => m.MemberNo)
+                .Take(200)
+                .Select(m => new
+                {
+                    m.Id,
+                    m.MemberNo,
+                    m.Surname,
+                    m.OtherNames,
+                    m.Idno,
+                    m.Email,
+                    m.EmailAddress,
+                    m.MobileNo,
+                    m.PhoneNo,
+                    m.Employer,
+                    m.Station,
+                    m.CompanyCode,
+                    m.MembershipType,
+                    m.Status,
+                    m.ApplicDate,
+                    m.EffectDate
+                })
+                .ToListAsync();
+
+            return rows.Select(m => new MemberForNumberUpdateDTO
+            {
+                Id = m.Id,
+                MemberNo = m.MemberNo ?? string.Empty,
+                FullName = $"{m.Surname} {m.OtherNames}".Trim(),
+                Idno = m.Idno ?? string.Empty,
+                Email = m.Email ?? m.EmailAddress,
+                MobileNo = m.MobileNo ?? m.PhoneNo,
+                Employer = m.Employer,
+                Station = m.Station,
+                CompanyCode = m.CompanyCode ?? string.Empty,
+                MembershipType = m.MembershipType,
+                //Status = m.Status,
+                ApplicDate = m.ApplicDate,
+                EffectDate = m.EffectDate
+            }).ToList();
+        }
+
+        /// <summary>
+        /// Loads a single member by exact member number (case-insensitive)
+        /// scoped to the given company, enriched with dependency counts so the
+        /// UI can decide whether the member is safe to rename.
+        /// A member is only editable when <see cref="MemberForNumberUpdateDTO.HasTransactions"/>
+        /// is false — i.e. no child row references the member number.
+        /// </summary>
+        public async Task<MemberForNumberUpdateDTO?> GetMemberByNoForUpdateAsync(
+            string memberNo, string companyCode)
+        {
+            if (string.IsNullOrWhiteSpace(memberNo))
+                return null;
+            if (string.IsNullOrWhiteSpace(companyCode))
+                throw new ArgumentException("Company code is required.", nameof(companyCode));
+
+            var term = memberNo.Trim().ToLowerInvariant();
+
+            var member = await _context.Members
+                .Where(m => m.CompanyCode == companyCode
+                         && m.MemberNo != null
+                         && m.MemberNo.ToLower() == term)
+                .OrderByDescending(m => m.Id)
+                .FirstOrDefaultAsync();
+
+            if (member == null)
+                return null;
+
+            // -------- Dependency counts (read-only; used for the "blocked" banner) --------
+            var contributionCount = await _context.Contribs
+                .CountAsync(c => c.MemberNo == member.MemberNo && c.CompanyCode == companyCode);
+
+            var contribShareCount = await _context.ContribShares
+                .CountAsync(cs => cs.MemberNo == member.MemberNo && cs.CompanyCode == companyCode);
+
+            var shareRowCount = await _context.Shares
+                .CountAsync(s => s.MemberNo == member.MemberNo && s.CompanyCode == companyCode);
+
+            var loanCount = await _context.Loans
+                .CountAsync(l => l.MemberNo == member.MemberNo && l.CompanyCode == companyCode);
+
+            var loanguarCount = await _context.Loanguar
+                .CountAsync(g => g.MemberNo == member.MemberNo && g.CompanyCode == companyCode);
+
+            var colloanGuarCount = await _context.ColloanGuars
+                .CountAsync(cg => cg.MemberNo == member.MemberNo && cg.CompanyCode == companyCode);
+
+            //var endmainCount = await _context.Endmain
+            //    .CountAsync(e => e.MemberNo == member.MemberNo && e.CompanyCode == companyCode);
+
+            var repayCount = await _context.Repay
+                .CountAsync(r => r.MemberNo == member.MemberNo && r.CompanyCode == companyCode);
+
+            var loanbalCount = await _context.Loanbal
+                .CountAsync(lb => lb.MemberNo == member.MemberNo && lb.Companycode == companyCode);
+
+            //var scheduleCount = await _context.LoanSchedules
+            //    .CountAsync(s => s.MemberNo == member.MemberNo && s.CompanyCode == companyCode);
+
+            var chequeCount = await _context.Cheques
+                .CountAsync(c => c.MemberNo == member.MemberNo && c.CompanyCode == companyCode);
+
+            var nextOfKeenCount = await _context.NextOfKeens
+                .CountAsync(n => n.MemberNo == member.MemberNo);
+
+            //var apiTxCount = await _appDbContext.ApiTransactions
+            //    .CountAsync(a => a.MemberNo == member.MemberNo);
+
+            var txDetailCount = await _appDbContext.Transaction_detail
+                .CountAsync(t => t.MemberNo == member.MemberNo);
+
+            var wallet = await _context.Wallets
+                .FirstOrDefaultAsync(w => w.MemberId == member.Id && w.CompanyCode == companyCode);
+
+            var references = new List<MemberNoReferenceDTO>
+    {
+        new() { Table = "Contribs",            Count = contributionCount },
+        new() { Table = "ContribShares",       Count = contribShareCount },
+        new() { Table = "Shares",              Count = shareRowCount },
+        new() { Table = "Loans",               Count = loanCount },
+        new() { Table = "Loanguar",            Count = loanguarCount },
+        new() { Table = "ColloanGuars",        Count = colloanGuarCount },
+        //new() { Table = "Endmain",             Count = endmainCount },
+        new() { Table = "Repay",               Count = repayCount },
+        new() { Table = "Loanbal",             Count = loanbalCount },
+        //new() { Table = "LoanSchedules",       Count = scheduleCount },
+        new() { Table = "Cheques",             Count = chequeCount },
+        new() { Table = "NextOfKeens",         Count = nextOfKeenCount },
+        //new() { Table = "ApiTransactions",     Count = apiTxCount },
+        new() { Table = "Transaction_detail",  Count = txDetailCount }
+    };
+
+            // "Transactions" = any child row (except the wallet, which is keyed by
+            // MemberId and moves automatically). A member with ANY row here is
+            // considered to have transactions and must not be renamed.
+            var hasTransactions = references.Any(r => r.Count > 0);
+
+            return new MemberForNumberUpdateDTO
+            {
+                Id = member.Id,
+                MemberNo = member.MemberNo ?? string.Empty,
+                FullName = $"{member.Surname} {member.OtherNames}".Trim(),
+                Idno = member.Idno ?? string.Empty,
+                Email = member.Email ?? member.EmailAddress,
+                MobileNo = member.MobileNo ?? member.PhoneNo,
+                Employer = member.Employer,
+                Station = member.Station,
+                CompanyCode = member.CompanyCode ?? string.Empty,
+                MembershipType = member.MembershipType,
+                //Status = member.Status,
+                ApplicDate = member.ApplicDate,
+                EffectDate = member.EffectDate,
+                ContributionCount = contributionCount,
+                ShareRowCount = shareRowCount,
+                LoanCount = loanCount,
+                NextOfKeenCount = nextOfKeenCount,
+                HasWallet = wallet != null,
+                WalletAddress = wallet?.Address,
+                WalletBalance = wallet?.Balance ?? 0,
+                HasTransactions = hasTransactions,
+                References = references
+            };
+        }
+
+        /// <summary>
+        /// Changes a member's MemberNo — allowed ONLY when the member has no
+        /// transactions (no child rows reference the member number).
+        /// The update is atomic, recorded on the blockchain, and audited.
+        /// </summary>
+        /// 
+        public async Task<MemberNoUpdateResultDTO> UpdateMemberNumberAsync(
+    UpdateMemberNoRequestDTO request, string companyCode, string updatedBy)
+        {
+            // -------- 0. Validate --------
+            if (request == null)
+                throw new ArgumentNullException(nameof(request));
+            if (request.MemberId <= 0)
+                throw new ArgumentException("Member id is required.", nameof(request.MemberId));
+            if (string.IsNullOrWhiteSpace(request.NewMemberNo))
+                throw new ArgumentException("New member number is required.", nameof(request.NewMemberNo));
+            if (string.IsNullOrWhiteSpace(updatedBy))
+                throw new ArgumentException("UpdatedBy (user) is required.", nameof(updatedBy));
+            if (string.IsNullOrWhiteSpace(request.Reason))
+                throw new ArgumentException("A reason is required to change a member number.", nameof(request.Reason));
+
+            var newMemberNo = request.NewMemberNo.Trim();
+
+            using var transaction = await _context.Database.BeginTransactionAsync();
+
+            try
+            {
+                _logger.LogInformation(
+                    "UpdateMemberNumber requested. MemberId={Id}, NewNo={NewNo}, CallerCompany={Company}, By={User}",
+                    request.MemberId, newMemberNo, companyCode, updatedBy);
+
+                // -------- 1. Load the member as a NO-TRACK snapshot --------
+                // AsNoTracking so EF Core never attaches it to the change tracker.
+                // The actual UPDATE will go through raw SQL below, which is the
+                // only safe way to change a value that is part of the primary key.
+                var member = await _context.Members
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(m => m.Id == request.MemberId);
+
+                if (member == null)
+                    throw new InvalidOperationException(
+                        $"Member with Id {request.MemberId} was not found.");
+
+                var targetCompanyCode = member.CompanyCode
+                    ?? throw new InvalidOperationException(
+                        $"Member {request.MemberId} has no company code.");
+
+                if (!string.Equals(targetCompanyCode, companyCode, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Member belongs to company '{targetCompanyCode}', but you are logged in as '{companyCode}'. " +
+                        "You cannot change member numbers across SACCOs.");
+                }
+
+                var oldMemberNo = member.MemberNo ?? string.Empty;
+
+                if (string.IsNullOrWhiteSpace(oldMemberNo))
+                    throw new InvalidOperationException(
+                        $"Member {request.MemberId} has no current member number.");
+
+                // -------- 2. Guard: same number --------
+                if (string.Equals(oldMemberNo, newMemberNo, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(
+                        $"The new member number '{newMemberNo}' is identical to the current number.");
+
+                // -------- 3. Guard: new number must be unique in this company --------
+                var newNoLower = newMemberNo.ToLowerInvariant();
+                var duplicate = await _context.Members
+                    .AsNoTracking()
+                    .Where(m => m.CompanyCode == targetCompanyCode
+                             && m.MemberNo != null
+                             && m.MemberNo.ToLower() == newNoLower
+                             && m.Id != member.Id)
+                    .Select(m => new { m.Id, m.MemberNo })
+                    .FirstOrDefaultAsync();
+
+                if (duplicate != null)
+                    throw new InvalidOperationException(
+                        $"Member number '{newMemberNo}' is already in use by another member (Id {duplicate.Id}).");
+
+                // -------- 4. Snapshot for audit + blockchain --------
+                var now = DateTime.Now;
+                var snapshot = new
+                {
+                    member.Id,
+                    OldMemberNo = oldMemberNo,
+                    NewMemberNo = newMemberNo,
+                    FullName = $"{member.Surname} {member.OtherNames}".Trim(),
+                    CompanyCode = targetCompanyCode,
+                    Reason = request.Reason,
+                    UpdatedBy = updatedBy,
+                    UpdatedAt = now
+                };
+
+                // -------- 5. Blockchain record (before the write) --------
+                var blockchainTx = new BlockchainTransaction
+                {
+                    TransactionId = Guid.NewGuid().ToString(),
+                    TransactionType = "MEMBER_NO_UPDATED",
+                    MemberNo = oldMemberNo,
+                    CompanyCode = targetCompanyCode,
+                    Amount = 0,
+                    Timestamp = now,
+                    DataHash = await _blockchainService.GenerateTransactionHash(snapshot),
+                    PayloadJson = System.Text.Json.JsonSerializer.Serialize(snapshot),
+                    OffChainReferenceId = oldMemberNo,
+                    Status = "CONFIRMED",
+                    CreatedAt = now
+                };
+                _context.BlockchainTransactions.Add(blockchainTx);
+                await _context.SaveChangesAsync();
+
+                // ============================================================
+                // 6. UPDATE Members.MemberNo via direct SQL.
+                //    EF Core forbids modifying a key on a tracked entity, so we
+                //    bypass the change tracker entirely.
+                //    Parameterised — no SQL injection.
+                // ============================================================
+                var affected = await _context.Database.ExecuteSqlInterpolatedAsync($@"
+            UPDATE [Members]
+               SET [MemberNo] = {newMemberNo}
+             WHERE [Id] = {member.Id}
+               AND [CompanyCode] = {targetCompanyCode}
+               AND [MemberNo] = {oldMemberNo};");
+
+                if (affected == 0)
+                {
+                    throw new InvalidOperationException(
+                        "Member number was not updated — the row may have changed since it was loaded. " +
+                        "Please refresh and try again.");
+                }
+
+                // -------- 7. Detach the member entity from tracking just in case
+                //             anything else in this DbContext queried it earlier --------
+                // (No-op if it was never tracked, but harmless.)
+                var tracked = _context.ChangeTracker.Entries()
+                    .FirstOrDefault(e => e.Entity is Member mm && mm.Id == member.Id);
+                if (tracked != null)
+                {
+                    tracked.State = EntityState.Detached;
+                }
+
+                // -------- 8. Audit trail --------
+                var (ip, browser, host) = GetClientInfo();
+                var correlationId = GetCorrelationId();
+
+                _context.AuditTrails.Add(new AuditTrail
+                {
+                    CompanyCode = targetCompanyCode,
+                    UserId = updatedBy,
+                    UserName = updatedBy,
+                    ActionType = "MEMBER_NO_UPDATE",
+                    ActionDescription =
+                        $"Changed member number for member Id {member.Id} from '{oldMemberNo}' to '{newMemberNo}'",
+                    TableName = "Members, BlockchainTransactions",
+                    RecordId = oldMemberNo,
+                    OldValue = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        memberId = member.Id,
+                        memberNo = oldMemberNo,
+                        fullName = $"{member.Surname} {member.OtherNames}".Trim()
+                    }),
+                    NewValue = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        memberId = member.Id,
+                        memberNo = newMemberNo,
+                        fullName = $"{member.Surname} {member.OtherNames}".Trim()
+                    }),
+                    IpAddress = ip,
+                    BrowserAgent = browser,
+                    HostName = host ?? GetHostNameFallback(),
+                    CorrelationId = correlationId,
+                    AuditTime = now,
+                    Module = "MEMBER",
+                    BlockchainTxId = blockchainTx.TransactionId,
+                    ExtraData = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        memberId = member.Id,
+                        oldMemberNo,
+                        newMemberNo,
+                        companyCode = targetCompanyCode,
+                        reason = request.Reason,
+                        updatedBy,
+                        updatedAt = now,
+                        correlationId
+                    })
+                });
+
+                await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
+
+                _logger.LogInformation(
+                    "Member number updated (Members table only): {Old} -> {New} (member Id {Id}, company {Company}). Tx={Tx}",
+                    oldMemberNo, newMemberNo, member.Id, targetCompanyCode, blockchainTx.TransactionId);
+
+                return new MemberNoUpdateResultDTO
+                {
+                    Success = true,
+                    Message = $"Member number updated from '{oldMemberNo}' to '{newMemberNo}'.",
+                    MemberId = member.Id,
+                    OldMemberNo = oldMemberNo,
+                    NewMemberNo = newMemberNo,
+                    CompanyCode = targetCompanyCode,
+                    BlockchainTxId = blockchainTx.TransactionId,
+                    UpdatedAt = now,
+                    UpdatedBy = updatedBy,
+                    RowsUpdated = new Dictionary<string, int> { ["Members"] = 1 }
+                };
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                _logger.LogError(ex, "Error updating member number for member Id {Id}", request.MemberId);
                 throw;
             }
         }

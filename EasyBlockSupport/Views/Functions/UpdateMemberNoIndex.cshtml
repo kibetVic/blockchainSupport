@@ -1,0 +1,514 @@
+﻿@{
+    ViewData["Title"] = "Update Member Number";
+    Layout = "~/Views/Shared/_Layout.cshtml";
+}
+
+<div class="container-fluid">
+    <div class="row">
+        <div class="col-md-11 mx-auto">
+
+            <div class="col-10">
+                <h2 class="page-title mb-0">
+                    <i class="bi bi-person-vcard text-primary me-2"></i>
+                    Update Member Number
+                </h2>
+            </div>
+
+            @if (TempData["ErrorMessage"] != null)
+            {
+                <div class="alert alert-danger alert-dismissible fade show">
+                    <i class="bi bi-exclamation-triangle-fill me-2"></i>
+                    @TempData["ErrorMessage"]
+                    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+                </div>
+            }
+            @if (TempData["SuccessMessage"] != null)
+            {
+                <div class="alert alert-success alert-dismissible fade show">
+                    <i class="bi bi-check-circle-fill me-2"></i>
+                    @TempData["SuccessMessage"]
+                    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+                </div>
+            }
+
+            <!-- ============================================================ -->
+            <!-- STEP 1 — SEARCH                                              -->
+            <!-- ============================================================ -->
+            <div class="card mt-3">
+                <div class="card-header bg-primary text-white">
+                    <h5 class="card-title mb-0">
+                        <i class="bi bi-search me-2"></i> Step 1 — Find the Member
+                    </h5>
+                </div>
+                <div class="card-body">
+                    <div class="alert alert-info">
+                        <i class="bi bi-info-circle me-2"></i>
+                        You are logged in to <strong id="companyCodeLabel">your SACCO</strong>.
+                        Search by <strong>member number</strong>, <strong>name</strong>,
+                        <strong>national ID</strong> or <strong>phone</strong>, then pick the
+                        member to change their number.
+                    </div>
+
+                    <div class="input-group mb-3">
+                        <input type="text" id="memberSearchTerm"
+                               class="form-control form-control-lg"
+                               placeholder="Enter member number, name, ID or phone..."
+                               autocomplete="off" />
+                        <button class="btn btn-primary" id="memberSearchBtn">
+                            <i class="bi bi-search"></i> Search
+                        </button>
+                    </div>
+
+                    <div id="memberSearchResults" style="display:none;"></div>
+                </div>
+            </div>
+
+            <!-- ============================================================ -->
+            <!-- STEP 2 — EDIT PANEL (filled by JS)                           -->
+            <!-- ============================================================ -->
+            <div id="editPanel" style="display:none;"></div>
+
+        </div>
+    </div>
+</div>
+
+<!-- Full-screen loading overlay -->
+<div id="loadingOverlay"
+     style="display:none; position:fixed; top:0; left:0; width:100%; height:100%;
+            background:rgba(0,0,0,0.5); z-index:9999; text-align:center; padding-top:20%;">
+    <div class="spinner-border text-light" style="width:3rem; height:3rem;" role="status">
+        <span class="visually-hidden">Loading...</span>
+    </div>
+    <div class="text-light mt-2" id="loadingMessage">Processing...</div>
+</div>
+
+@Html.AntiForgeryToken()
+
+@section Scripts {
+    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+    <script>
+        // ============================================================
+        // HELPERS
+        // ============================================================
+        function showLoading(show, message) {
+            if (show) {
+                $('#loadingMessage').text(message || 'Processing...');
+                $('#loadingOverlay').fadeIn(150);
+            } else {
+                $('#loadingOverlay').fadeOut(150);
+            }
+        }
+
+        function escapeHtml(text) {
+            if (text === null || text === undefined) return '';
+            const div = document.createElement('div');
+            div.textContent = String(text);
+            return div.innerHTML;
+        }
+
+        function formatNumber(n) {
+            if (n === null || n === undefined) return '';
+            return Number(n).toLocaleString(undefined,
+                { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        }
+
+        // ============================================================
+        // STEP 1 — SEARCH MEMBERS
+        // ============================================================
+        async function searchMembers() {
+            const term = $('#memberSearchTerm').val().trim();
+            const box = $('#memberSearchResults');
+
+            box.show().empty();
+            showLoading(true, 'Searching members...');
+
+            try {
+                const resp = await fetch(
+                    `/Functions/SearchMembersForNumberUpdate?searchTerm=${encodeURIComponent(term)}`);
+                const data = await resp.json();
+
+                showLoading(false);
+
+                if (!data.success) {
+                    box.html(`
+                        <div class="alert alert-danger">
+                            <i class="bi bi-exclamation-triangle-fill me-2"></i>
+                            ${escapeHtml(data.message)}
+                        </div>`);
+                    return;
+                }
+
+                $('#companyCodeLabel').text(data.companyCode);
+
+                if (!data.members || data.members.length === 0) {
+                    box.html(`
+                        <div class="alert alert-warning">
+                            <i class="bi bi-search me-2"></i>
+                            No members matched your search.
+                        </div>`);
+                    return;
+                }
+
+                renderMemberResults(data.members);
+            } catch (err) {
+                showLoading(false);
+                console.error(err);
+                box.html(`
+                    <div class="alert alert-danger">
+                        <i class="bi bi-exclamation-triangle-fill me-2"></i>
+                        Unexpected error: ${escapeHtml(err.message)}
+                    </div>`);
+            }
+        }
+
+        function renderMemberResults(members) {
+            const rows = members.map(m => `
+                <tr>
+                    <td class="fw-bold">${escapeHtml(m.memberNo)}</td>
+                    <td>${escapeHtml(m.fullName)}</td>
+                    <td>${escapeHtml(m.idno)}</td>
+                    <td>${escapeHtml(m.mobileNo || '')}</td>
+                    <td>${escapeHtml(m.membershipType || '')}</td>
+                    <td>
+                        <span class="badge ${m.status === 'Active' ? 'bg-success' : 'bg-secondary'}">
+                            ${escapeHtml(m.status || 'N/A')}
+                        </span>
+                    </td>
+                    <td class="text-end">
+                        <button type="button" class="btn btn-sm btn-primary select-member-btn"
+                                data-member-no="${escapeHtml(m.memberNo)}">
+                            <i class="bi bi-pencil-square"></i> Select
+                        </button>
+                    </td>
+                </tr>`).join('');
+
+            $('#memberSearchResults').html(`
+                <div class="table-responsive">
+                    <table class="table table-sm table-hover table-bordered align-middle">
+                        <thead class="table-light">
+                            <tr>
+                                <th>Member No</th>
+                                <th>Name</th>
+                                <th>National ID</th>
+                                <th>Phone</th>
+                                <th>Type</th>
+                                <th>Status</th>
+                                <th class="text-end">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>${rows}</tbody>
+                    </table>
+                </div>`);
+
+            $('.select-member-btn').on('click', function () {
+                const memberNo = $(this).data('member-no');
+                loadMemberForEdit(memberNo);
+            });
+        }
+
+        // ============================================================
+        // STEP 2 — LOAD MEMBER FOR EDIT
+        // ============================================================
+        async function loadMemberForEdit(memberNo) {
+            showLoading(true, 'Loading member details...');
+
+            try {
+                const resp = await fetch(
+                    `/Functions/GetMemberForNumberUpdate?memberNo=${encodeURIComponent(memberNo)}`);
+                const data = await resp.json();
+
+                showLoading(false);
+
+                if (!data.success) {
+                    Swal.fire('Not found', data.message, 'error');
+                    return;
+                }
+
+                renderEditPanel(data.member);
+                // Scroll to the edit panel
+                document.getElementById('editPanel')
+                    .scrollIntoView({ behavior: 'smooth', block: 'start' });
+            } catch (err) {
+                showLoading(false);
+                console.error(err);
+                Swal.fire('Error', 'Unexpected error: ' + err.message, 'error');
+            }
+        }
+
+        function renderEditPanel(m) {
+            const references = (m.references || []).filter(r => r.count > 0);
+            const refRows = references.length === 0
+                ? `<tr><td colspan="2" class="text-muted">No dependent rows.</td></tr>`
+                : references.map(r => `
+                    <tr>
+                        <td>${escapeHtml(r.table)}</td>
+                        <td class="text-end fw-bold">${r.count}</td>
+                    </tr>`).join('');
+
+            const totalRows = references.reduce((sum, r) => sum + r.count, 0);
+
+            $('#editPanel').show().html(`
+                <div class="card mt-3 border-danger">
+                    <div class="card-header bg-danger text-white d-flex justify-content-between">
+                        <h5 class="card-title mb-0">
+                            <i class="bi bi-pencil-square me-2"></i>
+                            Step 2 — Edit Member Number
+                        </h5>
+                        <span class="badge bg-light text-dark">ID #${m.id}</span>
+                    </div>
+                    <div class="card-body">
+
+                        <div class="alert alert-warning">
+                            <i class="bi bi-exclamation-triangle-fill me-2"></i>
+                            Changing the member number will <strong>update every linked table</strong>
+                            in the same transaction. <strong>This cannot be undone.</strong>
+                        </div>
+
+                        <!-- Current member info -->
+                        <div class="card mb-3">
+                            <div class="card-header bg-light">
+                                <h6 class="mb-0">Current Member Details</h6>
+                            </div>
+                            <div class="card-body">
+                                <div class="row">
+                                    <div class="col-md-6">
+                                        <table class="table table-sm table-borderless mb-0">
+                                            <tr>
+                                                <td class="text-muted" style="width:40%">Current Member No</td>
+                                                <td class="fw-bold fs-5 text-primary">${escapeHtml(m.memberNo)}</td>
+                                            </tr>
+                                            <tr>
+                                                <td class="text-muted">Full Name</td>
+                                                <td>${escapeHtml(m.fullName)}</td>
+                                            </tr>
+                                            <tr>
+                                                <td class="text-muted">National ID</td>
+                                                <td>${escapeHtml(m.idno || 'N/A')}</td>
+                                            </tr>
+                                            <tr>
+                                                <td class="text-muted">Phone</td>
+                                                <td>${escapeHtml(m.mobileNo || 'N/A')}</td>
+                                            </tr>
+                                            <tr>
+                                                <td class="text-muted">Email</td>
+                                                <td>${escapeHtml(m.email || 'N/A')}</td>
+                                            </tr>
+                                        </table>
+                                    </div>
+                                    <div class="col-md-6">
+                                        <table class="table table-sm table-borderless mb-0">
+                                            <tr>
+                                                <td class="text-muted" style="width:40%">Employer</td>
+                                                <td>${escapeHtml(m.employer || 'N/A')}</td>
+                                            </tr>
+                                            <tr>
+                                                <td class="text-muted">Station</td>
+                                                <td>${escapeHtml(m.station || 'N/A')}</td>
+                                            </tr>
+                                            <tr>
+                                                <td class="text-muted">Membership Type</td>
+                                                <td>${escapeHtml(m.membershipType || 'N/A')}</td>
+                                            </tr>
+                                            <tr>
+                                                <td class="text-muted">Status</td>
+                                                <td>
+                                                    <span class="badge ${m.status === 'Active' ? 'bg-success' : 'bg-secondary'}">
+                                                        ${escapeHtml(m.status || 'N/A')}
+                                                    </span>
+                                                </td>
+                                            </tr>
+                                            <tr>
+                                                <td class="text-muted">Company</td>
+                                                <td>${escapeHtml(m.companyCode)}</td>
+                                            </tr>
+                                        </table>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Linked tables -->
+                        <div class="card mb-3">
+                            <div class="card-header bg-light d-flex justify-content-between">
+                                <h6 class="mb-0">Linked Records (will be updated)</h6>
+                                <span class="badge bg-danger">${totalRows} row(s)</span>
+                            </div>
+                            <div class="card-body">
+                                <div class="row">
+                                    <div class="col-md-6">
+                                        <table class="table table-sm table-bordered mb-0">
+                                            <thead class="table-light">
+                                                <tr><th>Table</th><th class="text-end">Rows</th></tr>
+                                            </thead>
+                                            <tbody>${refRows}</tbody>
+                                        </table>
+                                    </div>
+                                    <div class="col-md-6">
+                                        <table class="table table-sm table-borderless mb-0">
+                                            <tr>
+                                                <td class="text-muted" style="width:50%">Wallet</td>
+                                                <td>
+                                                    ${m.hasWallet
+                                                        ? `<span class="badge bg-success">Present</span>
+                                                           <div class="small">${escapeHtml(m.walletAddress || '')}</div>
+                                                           <div class="small">Balance: ${formatNumber(m.walletBalance)}</div>`
+                                                        : `<span class="badge bg-secondary">None</span>`}
+                                                </td>
+                                            </tr>
+                                        </table>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Edit form -->
+                        <form id="editMemberForm" method="post" action="/Functions/ConfirmUpdateMemberNo">
+                            ${$('input[name="__RequestVerificationToken"]').prop('outerHTML')}
+
+                            <input type="hidden" name="MemberId" value="${m.id}" />
+
+                            <div class="row">
+                                <div class="col-md-6 mb-3">
+                                    <label class="form-label fw-bold">
+                                        New Member Number <span class="text-danger">*</span>
+                                    </label>
+                                    <input type="text" name="NewMemberNo" id="newMemberNo"
+                                           class="form-control form-control-lg"
+                                           required maxlength="50"
+                                           placeholder="Enter new member number..." />
+                                    <small class="form-text text-muted">
+                                        Must be unique within the SACCO.
+                                    </small>
+                                </div>
+                                <div class="col-md-6 mb-3">
+                                    <label class="form-label fw-bold">
+                                        Reason for change <span class="text-danger">*</span>
+                                    </label>
+                                    <input type="text" name="Reason" id="reason"
+                                           class="form-control form-control-lg"
+                                           required maxlength="500"
+                                           placeholder="e.g. Corrected typo in member number..." />
+                                </div>
+                            </div>
+
+                            <div class="form-check mb-3">
+                                <input class="form-check-input" type="checkbox" id="confirmCheck">
+                                <label class="form-check-label text-danger fw-bold" for="confirmCheck">
+                                    I understand this will update <strong>${totalRows + 1}</strong>
+                                    row(s) across ${references.length + 1} table(s) and cannot be undone.
+                                </label>
+                            </div>
+
+                            <div class="d-flex justify-content-end gap-2">
+                                <button type="button" class="btn btn-secondary" onclick="clearEditPanel()">
+                                    <i class="bi bi-x-circle"></i> Cancel
+                                </button>
+                                <button type="submit" class="btn btn-danger" id="submitBtn" disabled>
+                                    <i class="bi bi-save"></i> Save New Member Number
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>`);
+
+            // Enable submit only when checkbox ticked
+            $('#confirmCheck').on('change', function () {
+                $('#submitBtn').prop('disabled', !this.checked);
+            });
+
+            // Confirm before submitting
+            $('#editMemberForm').on('submit', async function (e) {
+                e.preventDefault();
+
+                const oldNo = m.memberNo;
+                const newNo = $('#newMemberNo').val().trim();
+                const reason = $('#reason').val().trim();
+
+                if (!newNo) {
+                    Swal.fire('Required', 'Please enter the new member number.', 'warning');
+                    return;
+                }
+                if (!reason) {
+                    Swal.fire('Required', 'Please provide a reason for the change.', 'warning');
+                    return;
+                }
+                if (newNo.toLowerCase() === oldNo.toLowerCase()) {
+                    Swal.fire('No change', 'The new member number is identical to the current one.', 'info');
+                    return;
+                }
+
+                const result = await Swal.fire({
+                    title: 'Confirm member number change',
+                    html: `
+                        <table class="table table-sm text-start">
+                            <tr><td><strong>Member:</strong></td><td>${escapeHtml(m.fullName)}</td></tr>
+                            <tr><td><strong>Current No:</strong></td><td>${escapeHtml(oldNo)}</td></tr>
+                            <tr><td><strong>New No:</strong></td><td class="text-danger fw-bold">${escapeHtml(newNo)}</td></tr>
+                            <tr><td><strong>Reason:</strong></td><td>${escapeHtml(reason)}</td></tr>
+                            <tr><td><strong>Rows to update:</strong></td><td>${totalRows + 1}</td></tr>
+                        </table>
+                        <p class="text-danger mb-0">This action cannot be undone.</p>`,
+                    icon: 'warning',
+                    showCancelButton: true,
+                    confirmButtonText: 'Yes, update',
+                    cancelButtonText: 'Cancel',
+                    confirmButtonColor: '#dc3545',
+                    reverseButtons: true
+                });
+
+                if (!result.isConfirmed) return;
+
+                showLoading(true, 'Updating member number...');
+                this.submit();
+            });
+        }
+
+        function clearEditPanel() {
+            $('#editPanel').hide().empty();
+        }
+
+        // ============================================================
+        // WIRING
+        // ============================================================
+        $(document).ready(function () {
+            $('#memberSearchBtn').on('click', searchMembers);
+
+            $('#memberSearchTerm').on('keypress', function (e) {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    searchMembers();
+                }
+            });
+
+            @if (TempData["SuccessMessage"] != null)
+            {
+                        <text>
+                        Swal.fire({
+                            toast: true,
+                            position: 'top-end',
+                            icon: 'success',
+                            title: @Html.Raw(System.Text.Json.JsonSerializer.Serialize(TempData["SuccessMessage"])),
+                            showConfirmButton: false,
+                            timer: 5000,
+                            timerProgressBar: true
+                        });
+                        </text>
+            }
+
+            @if (TempData["ErrorMessage"] != null)
+            {
+                        <text>
+                        Swal.fire({
+                            toast: true,
+                            position: 'top-end',
+                            icon: 'error',
+                            title: @Html.Raw(System.Text.Json.JsonSerializer.Serialize(TempData["ErrorMessage"])),
+                            showConfirmButton: false,
+                            timer: 6000,
+                            timerProgressBar: true
+                        });
+                        </text>
+            }
+        });
+    </script>
+}
